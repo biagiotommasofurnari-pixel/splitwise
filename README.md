@@ -39,6 +39,15 @@ L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
 20 secondi quando è aperta, quando torna in primo piano e con il pulsante
 **Aggiorna ora**.
 
+Anche le nuove versioni dell'app arrivano da sole a chi la usa dal link,
+senza reinstallare nulla: alla riapertura l'app scarica i file aggiornati.
+Se l'app resta aperta a lungo (per esempio dalla schermata home), quando
+torna in primo piano controlla se c'è una versione nuova e mostra in basso
+**«Nuova versione disponibile — tocca per aggiornare»**: toccando si
+ricarica con la versione nuova. Non si ricarica mai da sola, così una
+spesa in inserimento non si perde. Gruppi e spese stanno su Supabase,
+quindi gli aggiornamenti non fanno perdere dati.
+
 ---
 
 ## Passo 1 — Creare il database gratuito su Supabase (una volta sola)

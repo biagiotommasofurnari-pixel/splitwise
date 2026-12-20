@@ -1270,6 +1270,34 @@ render();
     window.addEventListener("online", () => refreshAllCloud(true));
   }
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
+    // Aggiornamenti: chi tiene l'app aperta a lungo (schermata home) deve
+    // ricevere le versioni nuove senza chiuderla. Controlliamo quando
+    // l'app torna in primo piano e, se c'è una versione nuova, mostriamo
+    // un avviso toccabile invece di ricaricare da soli: così una spesa
+    // in inserimento non si perde.
+    const hadController = !!navigator.serviceWorker.controller;
+    let updateShown = false;
+    const showUpdate = () => {
+      if (updateShown || !hadController) return;
+      updateShown = true;
+      const bar = document.createElement("button");
+      bar.className = "updatebar";
+      bar.textContent = "Nuova versione disponibile — tocca per aggiornare";
+      bar.onclick = () => location.reload();
+      document.body.appendChild(bar);
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", showUpdate);
+    navigator.serviceWorker.register("sw.js").then(reg => {
+      let lastCheck = 0;
+      const check = () => {
+        const now = Date.now();
+        if (now - lastCheck < 60000) return;
+        lastCheck = now;
+        reg.update().catch(() => {});
+      };
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+      window.addEventListener("focus", check);
+      setInterval(() => { if (!document.hidden) check(); }, 30 * 60000);
+    }).catch(() => {});
   }
 })();

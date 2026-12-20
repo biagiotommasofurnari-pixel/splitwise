@@ -1,7 +1,7 @@
 // Service worker leggero: cache dell'app shell per apertura rapida/offline.
 // I dati dei gruppi NON stanno qui: arrivano da Supabase (o dal localStorage
 // in modalità locale). Le chiamate a Supabase non vengono mai messe in cache.
-const CACHE = "conti-in-comune-v10";
+const CACHE = "conti-in-comune-v11";
 const SHELL = ["./", "index.html", "app.js", "config.js", "manifest.webmanifest",
                "logo.svg"];
 
