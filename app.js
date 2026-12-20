@@ -168,43 +168,119 @@ function parseReceiptText(text) {
   // Normalizza le confusioni OCR più comuni senza stravolgere il testo.
   const raw = String(text || "")
     .replace(/[€£]/g, "€")
-    .replace(/\bT[O0]TALE\b/gi, "TOTALE")
-    .replace(/\bIMP[O0]RT[O0]\b/gi, "IMPORTO")
     .replace(/(\d)\s*[-–—]\s*(\d{1,2})\s*[-–—]\s*(\d{4}|\d{2})\b/g, "$1-$2-$3");
   const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const amountRe = /(?:€|EUR)?\s*(\d{1,3}(?:[.\s]\d{3})+|\d+)[,.](\d{2})\b/g;
+
+  // Corregge lettere scambiate per cifre dentro i numeri: 3,5S -> 3,55,
+  // 3.S5 -> 3.55, l0,50 -> 10,50. Solo vicino a cifre/separatori.
+  function fixDigits(line) {
+    return String(line)
+      .replace(/(?<=[\d.,])\s*[Oo](?=\d)/g, "0")
+      .replace(/(?<=[\d.,])\s*[Ss](?=\d|\b)/g, "5")
+      .replace(/(?<=[\d.,])\s*[lI|](?=\d)/g, "1")
+      .replace(/\b[lI|](?=\d[.,]\d)/g, "1")
+      .replace(/\b[Oo](?=[.,]\d)/g, "0");
+  }
+  // Estrae importi in vari formati OCR: 3,55 / 3.55 / 3 55 / 3, 55 /
+  // 1.234,56 / 3,5 (una cifra decimale) / 355 (senza separatore, debole).
   function amountsIn(line) {
-    const out = []; let m; amountRe.lastIndex = 0;
-    while ((m = amountRe.exec(line))) {
-      const cents = parseInt(m[1].replace(/[.\s]/g, ""), 10) * 100 + parseInt(m[2], 10);
-      if (cents > 0 && cents <= 10000000) out.push(cents);
+    const s = fixDigits(line);
+    const out = [];
+    const re = /(-)?\s*(?:€|EUR)?\s*(?:(\d{1,3}(?:[.\s]\d{3})+)[,.]\s?(\d{2})|(\d+)[,.]\s?(\d{2})|(\d+)[,.](\d)(?!\d)|(\d+)\s+(\d{2})(?!\d)|(\d{3,6}))\s*(?:€|EUR)?/gi;
+    let m;
+    while ((m = re.exec(s))) {
+      if (m[1] === "-") continue; // sconti/importi negativi
+      let cents = null, kind = "standard";
+      if (m[2] !== undefined) cents = parseInt(m[2].replace(/[.\s]/g, ""), 10) * 100 + parseInt(m[3], 10);
+      else if (m[4] !== undefined) cents = parseInt(m[4], 10) * 100 + parseInt(m[5], 10);
+      else if (m[6] !== undefined) { cents = parseInt(m[6], 10) * 100 + parseInt(m[7], 10) * 10; kind = "onedec"; }
+      else if (m[8] !== undefined) { cents = parseInt(m[8], 10) * 100 + parseInt(m[9], 10); kind = "space"; }
+      else if (m[10] !== undefined) { cents = parseInt(m[10], 10); kind = "bare"; }
+      if (cents > 0 && cents <= 10000000)
+        out.push({ cents, kind, pos: m.index, text: m[0] });
     }
+    // Un "3 55" dentro una data/ora (04 12 2026, 17 39) non è un importo.
+    if (/\b\d{1,2}[\/.\-]\d{1,2}[\/.\-](\d{4}|\d{2})\b/.test(s) ||
+        /\b\d{1,2}:\d{2}\b/.test(s))
+      return out.filter(a => a.kind !== "space");
     return out;
   }
-  const excluded = /\b(iva|subtotale|sub totale|resto|contanti|contante|sconto|punti|saldo punti|imponibile|aliquota|di cui)\b/i;
+  const kindPenalty = { standard: 0, space: 8, onedec: 15, bare: 25 };
+  // Righe da non usare mai come totale (ma "Pagamento contante" è il totale).
+  const excludedRe = /\b(iva|di cui|sub\s?totale|resto|sconto|punti|imponibile|aliquota|saldo|tel|p\.?\s?iva|documento\s*n|reg\.|matricola)\b/i;
+  function keywordScore(line) {
+    // Parole chiave tolleranti alle storpiature OCR (T0TALE, IMP0RT0...).
+    const low = line.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/0/g, "o").replace(/1/g, "i");
+    if (/totale\s*(complessivo|generale|documento|scontrino|da\s+pagare)/.test(low)) return 110;
+    if (/importo\s+pagato/.test(low)) return 108;
+    if (/da\s+pagare/.test(low)) return 102;
+    if (/pagamento\s+(contante|contanti|carta|bancomat|elettronico)/.test(low)) return 100;
+    if (/\btotale\b/.test(low) && !/sub/.test(low)) return 95;
+    if (/\btot\.?\b/.test(low)) return 82;
+    if (/\bimporto\b/.test(low)) return 72;
+    if (/\bpagato\b|\bpagamento\b/.test(low)) return 62;
+    return 0;
+  }
+  const lineInfo = lines.map((line, i) => ({
+    i, line, kw: keywordScore(line),
+    excluded: excludedRe.test(line) && keywordScore(line) < 100,
+    amounts: amountsIn(line)
+  }));
   let best = null;
-  lines.forEach((line, i) => {
-    const low = line.toLowerCase();
-    let score = 0;
-    if (/totale\s*(complessivo|generale|documento|scontrino)/.test(low)) score = 110;
-    else if (/importo\s+pagato|pagato\s*[:€]/.test(low)) score = 105;
-    else if (/da\s+pagare|totale\s+da\s+pagare/.test(low)) score = 100;
-    else if (/\btotale\b/.test(low) && !/sub/.test(low)) score = 95;
-    else if (/\btot\.?\b/.test(low)) score = 80;
-    else if (/\bimporto\b/.test(low) && !excluded.test(low)) score = 70;
-    else if (/pagamento|pagato|carta|bancomat/.test(low) && !excluded.test(low)) score = 40;
-    if (excluded.test(low) && score < 100) return;
-    let cands = amountsIn(line);
-    if (!cands.length && score >= 70 && lines[i + 1]) cands = amountsIn(lines[i + 1]);
-    if (!cands.length && score >= 95 && lines[i - 1]) cands = amountsIn(lines[i - 1]);
-    cands.forEach(cents => {
-      const sc = score || (line.includes("€") ? 10 : 1);
-      if (!best || sc > best.score || (sc === best.score && cents > best.cents))
-        best = { cents, score: sc };
+  function consider(cents, score, fallback) {
+    if (!best || score > best.score || (score === best.score && cents > best.cents))
+      best = { cents, score, fallback: !!fallback };
+  }
+  // 1) Importo sulla riga della parola chiave o entro 2 righe (colonne
+  //    separate: spesso le cifre stanno in un blocco a parte).
+  lineInfo.forEach(info => {
+    if (info.kw < 62 || info.excluded) return;
+    for (let d = -2; d <= 2; d++) {
+      const other = lineInfo[info.i + d];
+      if (!other || (other.excluded && d !== 0)) continue;
+      other.amounts.forEach(a => {
+        // Senza separatore (355) solo vicino a parola chiave forte.
+        if (a.kind === "bare" && info.kw < 95) return;
+        consider(a.cents, info.kw - (d < 0 ? -d * 18 : d * 7) - kindPenalty[a.kind], false);
+      });
+    }
+  });
+  // 2) Importo ripetuto: totale/contante/pagato si ripetono sullo scontrino.
+  const freq = new Map();
+  lineInfo.forEach(info => {
+    if (info.excluded) return;
+    info.amounts.forEach(a => {
+      if (a.kind === "onedec") return;
+      const e = freq.get(a.cents) || { count: 0, kinds: new Set(), nearKw: false, last: -1 };
+      e.count++; e.kinds.add(a.kind); e.last = info.i;
+      if (info.kw >= 62) e.nearKw = true;
+      freq.set(a.cents, e);
     });
   });
-  const amountCents = best && best.score >= 10 ? best.cents : null;
+  freq.forEach((e, cents) => {
+    if (e.count < 2) return;
+    const bareOnly = e.kinds.size === 1 && e.kinds.has("bare");
+    if (bareOnly && !e.nearKw && e.count < 3) return;
+    if (!e.nearKw && e.count < 3) return;
+    consider(cents, 78 + Math.min(e.count, 4) * 4 - (bareOnly ? 15 : 0), false);
+  });
+  // 3) Fallback ragionato: meglio proporre l'importo più plausibile
+  //    (l'ultimo non escluso, di solito in fondo: il pagato) con invito
+  //    a controllare, piuttosto che niente. Mai IVA/resto/sconto.
+  if (!best || best.score < 62) {
+    let last = null;
+    lineInfo.forEach(info => {
+      if (info.excluded) return;
+      info.amounts.forEach(a => {
+        if (a.kind === "standard" || a.kind === "space") last = a;
+      });
+    });
+    if (last) consider(last.cents, 38 - kindPenalty[last.kind], true);
+  }
+  const amountCents = best && best.score >= 30 ? best.cents : null;
   const amountScore = amountCents ? best.score : 0;
+  const amountFallback = !!(amountCents && best.fallback);
   let date = null;
   const months = { gen:1, feb:2, mar:3, apr:4, mag:5, giu:6, lug:7, ago:8, set:9, ott:10, nov:11, dic:12 };
   function validDate(d, m, y) {
@@ -228,7 +304,7 @@ function parseReceiptText(text) {
     const past = dateCands.filter(d => d <= limit).sort();
     date = past.length ? past[past.length - 1] : dateCands.sort()[0];
   }
-  return { amountCents, amountScore, date };
+  return { amountCents, amountScore, amountFallback, date };
 }
 // Punteggio per scegliere l'orientamento migliore tra più letture OCR.
 function scoreOcrResult(r) {
@@ -361,9 +437,16 @@ async function readReceiptOcr(file, token) {
         dateEl.value = found.date; applied.push("data");
       }
     }
-    if (applied.length)
-      setOcrStatus("✅ " + applied.join(" e ") + " riconosciut" + (applied.length > 1 ? "i" : "o") +
-                   " dallo scontrino: controlla prima di salvare.");
+    if (applied.length) {
+      const what = applied.length > 1 ? "importo e data riconosciuti"
+        : applied[0] === "importo" ? "importo riconosciuto" : "data riconosciuta";
+      let msg = "✅ " + what + " dallo scontrino: controlla prima di salvare.";
+      if (found.amountFallback && applied.includes("importo"))
+        msg += " L'importo è una proposta da controllare bene.";
+      if (!found.amountCents) msg += " Importo da inserire a mano.";
+      if (!found.date) msg += " Data da inserire a mano.";
+      setOcrStatus(msg);
+    }
     else if (found.amountCents || found.date)
       setOcrStatus("Ho letto qualcosa dallo scontrino ma ho lasciato i tuoi valori: controlla importo e data.");
     else

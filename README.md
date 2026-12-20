@@ -31,7 +31,9 @@ quel caso inserisci importo e data a mano. Se avevi già compilato i
 campi, l'app chiede conferma prima di sostituirli. Se lo scontrino è
 fotografato di lato o capovolto, l'app prova da sola i vari orientamenti
 e sceglie la lettura migliore; la lettura può quindi richiedere qualche
-secondo in più.
+secondo in più. Per l'importo riconosce anche formati come 3.55,
+3 55 o 355 e usa l'importo ripetuto (totale/contante/pagato); se non è
+sicura, propone comunque l'importo più plausibile da controllare.
 
 L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
 20 secondi quando è aperta, quando torna in primo piano e con il pulsante
