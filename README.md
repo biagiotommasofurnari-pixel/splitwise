@@ -1,0 +1,160 @@
+# Conti in Comune — versione web sincronizzata
+
+App tipo Splitwise, gratuita, in italiano, senza account e senza opzioni a
+pagamento. Si apre dal browser su **Android e iPhone**, si aggiunge alla
+schermata home come un'app, e i gruppi si sincronizzano tra telefoni tramite
+un **codice invito**.
+
+- Pagina pubblicata gratis su **GitHub Pages**.
+- Dati condivisi su **Supabase** (piano gratuito).
+- Finché Supabase non è configurato, l'app funziona in **modalità locale**
+  (dati solo su quel telefono, come l'APK): puoi provarla subito.
+
+## Cosa sa fare
+
+Gruppi e persone, spese con descrizione/importo/chi ha pagato/data/
+partecipanti, divisione in parti uguali o a quote personalizzate, saldi,
+rimborsi minimi per pareggiare, "segna come pagato", pagamenti manuali,
+storico, modifica/elimina spesa, condivisione del riepilogo e dell'invito.
+
+L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
+20 secondi quando è aperta, quando torna in primo piano e con il pulsante
+**Aggiorna ora**.
+
+---
+
+## Passo 1 — Creare il database gratuito su Supabase (una volta sola)
+
+1. Vai su <https://supabase.com>, crea un account gratuito (puoi usare
+   l'accesso con GitHub).
+2. Premi **New project**, dai un nome (es. `conti-in-comune`), scegli una
+   password del database e la regione più vicina (es. EU West). Aspetta che
+   il progetto sia pronto.
+3. Nel menu a sinistra apri **SQL Editor**, premi **New query**.
+4. Apri il file **`supabase-setup.sql`** di questa cartella, copia **tutto**
+   il contenuto, incollalo nell'editor e premi **Run**.
+   Deve finire senza errori. (Puoi rieseguirlo quando vuoi: non cancella i
+   dati esistenti.)
+5. Nel menu apri **Project Settings → API** e copia due valori:
+   - **Project URL** (tipo `https://abcdefghijklm.supabase.co`)
+   - **anon public** key (una lunga stringa che inizia con `eyJ...`)
+6. Apri il file **`config.js`** e incolla i due valori:
+
+   ```js
+   window.CIC_CONFIG = {
+     SUPABASE_URL: "https://abcdefghijklm.supabase.co",
+     SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...."
+   };
+   ```
+
+> ⚠️ La **anon key** può stare nel codice pubblico: è fatta apposta.
+> Non incollare **mai** la chiave **service_role** in `config.js` o su
+> GitHub: quella è segreta e bypassa ogni protezione.
+
+## Passo 2 — Pubblicare la pagina su GitHub Pages
+
+1. Su <https://github.com> crea un nuovo repository, es.
+   **`conti-in-comune`** (pubblico: GitHub Pages gratuito richiede repo
+   pubblico, salvo piani a pagamento).
+2. Carica **tutti i file di questa cartella** nel repository, mantenendo la
+   struttura (compresa la cartella `icons/` e il file `.nojekyll`):
+   - dal sito: **Add file → Upload files**, trascina i file, poi
+     **Commit changes**;
+   - oppure da terminale:
+     ```bash
+     git init
+     git add .
+     git commit -m "Conti in Comune web"
+     git branch -M main
+     git remote add origin https://github.com/TUO-USERNAME/conti-in-comune.git
+     git push -u origin main
+     ```
+3. Nel repository vai in **Settings → Pages**:
+   - **Source**: *Deploy from a branch*
+   - **Branch**: `main`, cartella `/ (root)` → **Save**.
+4. Dopo un minuto la pagina è online all'indirizzo:
+   `https://TUO-USERNAME.github.io/conti-in-comune/`
+
+Ogni volta che modifichi un file (es. `config.js`) e fai commit, GitHub
+Pages ripubblica da solo entro un minuto circa.
+
+## Passo 3 — Aprire l'app sui telefoni e aggiungerla alla home
+
+Apri il link `https://TUO-USERNAME.github.io/conti-in-comune/` sul telefono.
+
+- **Android (Chrome):** menu ⋮ → **Aggiungi a schermata Home** (o
+  **Installa app** se compare). L'icona si comporterà come un'app.
+- **iPhone (Safari):** pulsante **Condividi** → **Aggiungi alla schermata
+  Home** → **Aggiungi**.
+
+Se in alto vedi la fascia gialla "Modalità locale", Supabase non è ancora
+configurato: ricontrolla il Passo 1 (valori in `config.js` e file ricaricato
+su GitHub). Se vedi "Sincronizzazione attiva", sei a posto.
+
+## Passo 4 — Creare un gruppo e condividere il codice invito
+
+1. Tocca **+ Gruppo**, scrivi nome e persone, crea il gruppo.
+2. L'app mostra il **codice invito** (8 caratteri, es. `K7M2QX4P`), anche
+   nella scheda **Gruppo** del gruppo stesso.
+3. Tocca **Condividi invito** e mandalo agli altri (WhatsApp, mail…):
+   contiene il link con il codice già dentro.
+4. Chi lo riceve apre il link sul suo telefono, Android o iPhone, e entra
+   subito nel gruppo; oppure apre l'app e tocca **Entra con un codice
+   invito** scrivendo il codice a mano.
+5. Da quel momento spese, saldi e rimborsi sono gli stessi su tutti i
+   telefoni collegati.
+
+Per uscire da un gruppo solo sul tuo telefono: scheda **Gruppo → Esci dal
+gruppo su questo telefono** (per rientrare serve di nuovo il codice).
+**Elimina gruppo per tutti** invece cancella il gruppo e le spese ovunque.
+
+---
+
+## Sicurezza: cosa significa "codice invito"
+
+Non ci sono account personali: **il codice invito è la chiave del gruppo**.
+Chi lo conosce può vedere e modificare spese e rimborsi di quel gruppo,
+come se fosse uno dei partecipanti. Quindi:
+
+- condividi il codice solo con le persone del gruppo;
+- non pubblicarlo in chiaro in posti pubblici;
+- se il codice finisce in mani sbagliate, crea un nuovo gruppo e sposta lì
+  le persone (il vecchio codice non si può cambiare).
+
+Le tabelle Supabase sono chiuse: con la anon key pubblica **non** si possono
+leggere le tabelle né elencare i gruppi. L'app parla solo con funzioni che
+richiedono il codice del gruppo. Resta il fatto che è un modello pensato per
+gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
+
+## Limiti da sapere
+
+- **Serve internet per salvare** nei gruppi condivisi: senza connessione la
+  spesa non viene salvata online e l'app te lo segnala; riprova quando torna
+  la rete. La copia locale sul telefono resta consultabile offline.
+- L'aggiornamento è ogni ~20 secondi/app in primo piano, non istantaneo al
+  millisecondo.
+- Se due persone modificano la **stessa spesa** nello stesso momento,
+  vince l'ultima salvata.
+- I gruppi creati in **modalità locale** (fascia gialla, badge "SOLO QUI")
+  restano solo su quel telefono anche dopo la configurazione: per
+  condividerli, ricreali come gruppi nuovi e reinserisci le spese, oppure
+  usa "Condividi riepilogo" come copia di sicurezza.
+- Piano gratuito Supabase: più che sufficiente per gruppi di persone.
+  Nota: i progetti gratuiti Supabase vengono **messi in pausa dopo circa
+  una settimana di inattività**; in quel caso riattiva il progetto dal
+  pannello Supabase (pulsante *Restore*) e l'app riparte, dati inclusi.
+- GitHub Pages gratuito richiede repository **pubblico**: il codice della
+  pagina e la anon key sono visibili, ma i dati dei gruppi no (servono i
+  codici invito).
+
+## File
+
+| File | A cosa serve |
+|---|---|
+| `index.html` | La pagina dell'app |
+| `app.js` | Tutta la logica (gruppi, spese, saldi, sincronizzazione) |
+| `config.js` | **Da compilare**: URL e anon key del tuo progetto Supabase |
+| `supabase-setup.sql` | Da incollare in Supabase → SQL Editor (una volta sola) |
+| `manifest.webmanifest`, `sw.js`, `icons/` | Installazione sulla schermata home |
+| `.nojekyll` | Dice a GitHub Pages di pubblicare i file così come sono |
+| `README.md` | Queste istruzioni |

@@ -1,0 +1,561 @@
+"use strict";
+/* Conti in Comune — versione web sincronizzata.
+   - Se config.js contiene URL e anon key Supabase: i gruppi nuovi sono
+     condivisi (codice invito), sincronizzati tra Android e iPhone.
+   - Se config.js è vuoto: modalità locale, dati solo su questo telefono.
+   I gruppi locali già presenti restano locali anche dopo la configurazione. */
+const KEY = "contiInComune.web.v1";
+const CFG = window.CIC_CONFIG || {};
+const CLOUD = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
+let db = load();
+let view = { name: "home", groupId: null, tab: "spese" };
+let editingExpense = null;
+let syncing = false;
+let lastSync = null;
+
+function uid() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0, v = c === "x" ? r : (r & 0x3 | 0x8);
+    return v.toString(16);
+  });
+}
+function load() {
+  try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && Array.isArray(d.groups)) return d; } catch (e) {}
+  return { groups: [] };
+}
+function save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {} }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function eur(cents) { return (cents / 100).toLocaleString("it-IT", { style: "currency", currency: "EUR" }); }
+function parseMoney(v) {
+  if (typeof v === "number") return Math.round(v * 100);
+  v = String(v || "").trim().replace(/\s/g, "").replace("€", "");
+  if (!v) return NaN;
+  if (v.includes(",") && v.includes(".")) v = v.replace(/\./g, "").replace(",", ".");
+  else v = v.replace(",", ".");
+  const n = Number(v); return isFinite(n) ? Math.round(n * 100) : NaN;
+}
+function fmtDate(d) { if (!d) return ""; const p = String(d).slice(0, 10).split("-"); return p.length === 3 ? p[2] + "/" + p[1] + "/" + p[0] : d; }
+function today() { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+function group() { return db.groups.find(g => g.id === view.groupId); }
+function memberName(g, id) { const m = g.members.find(x => x.id === id); return m ? m.name : "(rimosso)"; }
+function toast(msg) { const t = document.getElementById("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 2800); }
+
+/* ---------- Supabase (REST, nessuna libreria esterna) ---------- */
+async function rpc(fn, args) {
+  const res = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/rpc/" + fn, {
+    method: "POST",
+    headers: {
+      "apikey": CFG.SUPABASE_ANON_KEY,
+      "Authorization": "Bearer " + CFG.SUPABASE_ANON_KEY,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(args || {})
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) {}
+  if (!res.ok) {
+    const msg = (data && (data.message || data.hint || data.details)) || ("Errore " + res.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+function cloudGroupFromServer(g) {
+  return {
+    id: g.id, name: g.name, inviteCode: g.invite_code, cloud: true,
+    members: (g.members || []).map(m => ({ id: m.id, name: m.name })),
+    expenses: (g.expenses || []).map(e => ({
+      id: e.id, desc: e.description, amountCents: e.amount_cents, payerId: e.payer_id,
+      date: String(e.expense_date).slice(0, 10), splitType: e.split_type,
+      shares: e.shares || {}, createdAt: Date.parse(e.created_at) || 0
+    })),
+    payments: (g.payments || []).map(p => ({
+      id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents,
+      date: String(p.payment_date).slice(0, 10), note: p.note || "",
+      createdAt: Date.parse(p.created_at) || 0
+    })),
+    createdAt: Date.parse(g.created_at) || Date.now()
+  };
+}
+async function refreshCloudGroup(code) {
+  const data = await rpc("cic_get_group", { p_code: code });
+  if (!data) return null;
+  const fresh = cloudGroupFromServer(data);
+  const i = db.groups.findIndex(g => g.cloud && g.inviteCode === fresh.inviteCode);
+  if (i >= 0) db.groups[i] = fresh; else db.groups.push(fresh);
+  save();
+  return fresh;
+}
+async function refreshAllCloud(silent) {
+  if (!CLOUD || syncing) return;
+  const codes = db.groups.filter(g => g.cloud && g.inviteCode).map(g => g.inviteCode);
+  if (!codes.length) return;
+  syncing = true;
+  try {
+    for (const code of codes) {
+      try { await refreshCloudGroup(code); } catch (e) { if (!silent) throw e; }
+    }
+    lastSync = new Date();
+    render();
+  } catch (e) {
+    if (!silent) toast("Sincronizzazione non riuscita: " + e.message);
+  } finally { syncing = false; }
+}
+async function cloudOp(fn, args, successMsg) {
+  try {
+    const data = await rpc(fn, args);
+    lastSync = new Date();
+    if (successMsg) toast(successMsg);
+    return data;
+  } catch (e) {
+    toast("Non salvato online: " + e.message + ". Controlla la connessione e riprova.");
+    return undefined;
+  }
+}
+
+/* ---------- Calcoli ---------- */
+function balances(g) {
+  const b = {}; g.members.forEach(m => b[m.id] = 0);
+  g.expenses.forEach(e => {
+    if (b[e.payerId] === undefined) b[e.payerId] = 0;
+    b[e.payerId] += e.amountCents;
+    Object.entries(e.shares || {}).forEach(([id, c]) => { if (b[id] === undefined) b[id] = 0; b[id] -= c; });
+  });
+  g.payments.forEach(p => {
+    if (b[p.fromId] === undefined) b[p.fromId] = 0;
+    if (b[p.toId] === undefined) b[p.toId] = 0;
+    b[p.fromId] += p.amountCents; b[p.toId] -= p.amountCents;
+  });
+  return b;
+}
+function settlements(g) {
+  const b = balances(g);
+  const debtors = Object.entries(b).filter(([, v]) => v < 0).map(([id, v]) => ({ id, amt: -v })).sort((a, b2) => b2.amt - a.amt);
+  const creditors = Object.entries(b).filter(([, v]) => v > 0).map(([id, v]) => ({ id, amt: v })).sort((a, b2) => b2.amt - a.amt);
+  const out = []; let i = 0, j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const amt = Math.min(debtors[i].amt, creditors[j].amt);
+    if (amt > 0) out.push({ fromId: debtors[i].id, toId: creditors[j].id, amountCents: amt });
+    debtors[i].amt -= amt; creditors[j].amt -= amt;
+    if (debtors[i].amt === 0) i++;
+    if (creditors[j].amt === 0) j++;
+  }
+  return out;
+}
+function equalShares(amount, ids) {
+  const base = Math.floor(amount / ids.length); let rest = amount - base * ids.length; const s = {};
+  ids.forEach(id => { s[id] = base + (rest > 0 ? 1 : 0); if (rest > 0) rest--; });
+  return s;
+}
+
+/* ---------- Viste ---------- */
+function statusBanner() {
+  if (CLOUD) {
+    const when = lastSync ? " Ultimo aggiornamento " + lastSync.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" }) + "." : "";
+    return `<div class="banner cloud"><b>Sincronizzazione attiva.</b> I gruppi con codice invito sono condivisi tra telefoni Android e iPhone.${when}
+    <div class="actions"><button onclick="refreshAllCloud(false)">Aggiorna ora</button>
+    <button onclick="joinForm()">Entra con un codice invito</button></div></div>`;
+  }
+  return `<div class="banner local"><b>Modalità locale.</b> Supabase non è ancora configurato in <b>config.js</b>: i dati restano solo su questo telefono, come nell'APK. Segui il README per attivare la sincronizzazione.</div>`;
+}
+function render() {
+  const app = document.getElementById("app"), fab = document.getElementById("fab");
+  if (view.name === "home") {
+    document.getElementById("title").textContent = "Conti in Comune";
+    document.getElementById("subtitle").textContent = CLOUD ? "Spese di gruppo sincronizzate, senza account" : "Spese di gruppo, senza account e senza costi";
+    fab.textContent = "+ Gruppo"; fab.onclick = () => groupForm();
+    let html = statusBanner();
+    if (!db.groups.length) {
+      html += `<div class="card empty"><h2>Nessun gruppo</h2><p>Crea il primo gruppo, ad esempio “Viaggio Sicilia”, “Casa” o “Amici”${CLOUD ? ", oppure entra in un gruppo esistente con il suo codice invito" : ""}.</p>
+      <div class="actions"><button class="primary" onclick="groupForm()">Crea gruppo</button>
+      ${CLOUD ? `<button onclick="joinForm()">Ho un codice invito</button>` : ""}</div></div>
+      <div class="card"><h3>Come funziona</h3><p class="small">Aggiungi le persone e le spese: l'app calcola saldi e rimborsi minimi per pareggiare.${CLOUD ? " Condividi il codice invito del gruppo: chi lo inserisce sul suo telefono, Android o iPhone, vede e modifica le stesse spese." : ""}</p></div>`;
+      app.innerHTML = html;
+      return;
+    }
+    html += db.groups.map(g => {
+      const total = g.expenses.reduce((s, e) => s + e.amountCents, 0);
+      const pend = settlements(g).length;
+      return `<div class="card group" onclick="openGroup('${g.id}')">
+        <div class="row"><div class="avatar">${esc(g.name.trim().charAt(0).toUpperCase() || "G")}</div>
+        <div class="grow"><h2>${esc(g.name)} <span class="badge ${g.cloud ? "cloud" : "local"}">${g.cloud ? "CONDIVISO" : "SOLO QUI"}</span></h2>
+        <div class="muted">${g.members.length} persone · ${g.expenses.length} spese · totale ${eur(total)}</div>
+        <div class="small ${pend ? "neg" : "pos"}">${pend ? pend + " rimborsi da fare" : "Tutti in pari"}</div></div><div>›</div></div></div>`;
+    }).join("");
+    app.innerHTML = html;
+    return;
+  }
+  const g = group(); if (!g) { view = { name: "home", groupId: null, tab: "spese" }; render(); return; }
+  document.getElementById("title").textContent = g.name;
+  document.getElementById("subtitle").textContent = g.members.map(m => m.name).join(", ") + (g.cloud ? " · codice " + g.inviteCode : " · solo su questo telefono");
+  fab.textContent = "+ Spesa"; fab.onclick = () => expenseForm();
+  let html = `<button class="ghost" onclick="goHome()">‹ Tutti i gruppi</button>
+  <div class="tabs">
+    ${[["spese", "Spese"], ["saldi", "Saldi e rimborsi"], ["storico", "Storico"], ["gruppo", "Gruppo"]].map(([k, l]) => `<button class="${view.tab === k ? "on" : ""}" onclick="setTab('${k}')">${l}</button>`).join("")}
+  </div>`;
+  if (view.tab === "spese") html += expensesHtml(g);
+  else if (view.tab === "saldi") html += balancesHtml(g);
+  else if (view.tab === "storico") html += historyHtml(g);
+  else html += groupHtml(g);
+  app.innerHTML = html;
+}
+function goHome() { view = { name: "home", groupId: null, tab: "spese" }; render(); }
+function openGroup(id) {
+  view = { name: "group", groupId: id, tab: "spese" }; render();
+  const g = group();
+  if (g && g.cloud) refreshCloudGroup(g.inviteCode).then(() => render()).catch(() => {});
+}
+function setTab(t) { view.tab = t; render(); }
+
+function expensesHtml(g) {
+  const total = g.expenses.reduce((s, e) => s + e.amountCents, 0);
+  let h = `<div class="card"><div class="row"><div class="grow"><div class="muted">Totale spese</div><h2>${eur(total)}</h2></div>
+  <button onclick="shareSummary()">Condividi riepilogo</button></div></div>`;
+  if (!g.expenses.length) return h + `<div class="card empty">Nessuna spesa. Tocca “+ Spesa” per aggiungerne una.</div>`;
+  const list = [...g.expenses].sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
+  return h + `<div class="card">` + list.map(e => {
+    const parts = Object.keys(e.shares || {}).map(id => memberName(g, id)).join(", ");
+    return `<div class="item"><div class="row"><div class="grow"><b>${esc(e.desc)}</b>
+    <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
+    <div class="small">Divisa tra: ${esc(parts)}</div></div>
+    <div class="money">${eur(e.amountCents)}</div></div>
+    <div class="actions"><button onclick="expenseForm('${e.id}')">Modifica</button>
+    <button class="warn" onclick="deleteExpense('${e.id}')">Elimina</button></div></div>`;
+  }).join("") + `</div>`;
+}
+function balancesHtml(g) {
+  const b = balances(g), s = settlements(g);
+  let h = `<div class="card"><h2>Saldi</h2>` + g.members.map(m => {
+    const v = b[m.id] || 0;
+    const txt = v > 0 ? "deve ricevere " + eur(v) : v < 0 ? "deve dare " + eur(-v) : "in pari";
+    return `<div class="item row"><div class="avatar">${esc(m.name.charAt(0).toUpperCase())}</div>
+    <div class="grow"><b>${esc(m.name)}</b><div class="muted">${txt}</div></div>
+    <div class="money ${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${eur(v)}</div></div>`;
+  }).join("") + `</div>`;
+  h += `<div class="card"><h2>Rimborsi per pareggiare</h2>`;
+  if (!s.length) h += `<p class="pos"><b>Tutti in pari.</b></p>`;
+  else h += s.map((x, i) => `<div class="item"><div class="row"><div class="grow"><b>${esc(memberName(g, x.fromId))}</b> → <b>${esc(memberName(g, x.toId))}</b></div>
+    <div class="money">${eur(x.amountCents)}</div></div>
+    <div class="actions"><button class="primary" onclick="markPaid(${i})">Segna come pagato</button></div></div>`).join("");
+  h += `<div class="actions"><button onclick="paymentForm()">Registra un pagamento</button>
+  <button onclick="shareSummary()">Condividi riepilogo</button></div></div>`;
+  return h;
+}
+function historyHtml(g) {
+  const ev = [];
+  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)} pagati da ${esc(memberName(g, e.payerId))}` }));
+  g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${eur(p.amountCents)}${p.note ? " · " + esc(p.note) : ""}` }));
+  ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
+  if (!ev.length) return `<div class="card empty">Nessuna attività.</div>`;
+  return `<div class="card"><h2>Storico</h2>` + ev.map(x => `<div class="item"><div class="muted">${fmtDate(x.date)}</div><div>${x.html}</div>
+  ${x.id ? `<div class="actions"><button class="warn" onclick="deletePayment('${x.id}')">Elimina rimborso</button></div>` : ""}</div>`).join("") + `</div>`;
+}
+function groupHtml(g) {
+  let invite = "";
+  if (g.cloud) {
+    invite = `<div class="card"><h2>Codice invito</h2>
+    <p class="small">Chi inserisce questo codice sul suo telefono, Android o iPhone, entra nel gruppo e vede le stesse spese. Condividilo solo con le persone del gruppo: chi ha il codice può vedere e modificare tutto.</p>
+    <div class="code">${esc(g.inviteCode)}</div>
+    <div class="actions"><button class="primary" onclick="shareInvite()">Condividi invito</button>
+    <button onclick="copyInvite()">Copia codice</button></div>
+    <div class="actions"><button onclick="leaveGroup()">Esci dal gruppo su questo telefono</button></div></div>`;
+  } else if (CLOUD) {
+    invite = `<div class="card"><h2>Gruppo locale</h2><p class="small">Questo gruppo esiste solo su questo telefono. I gruppi nuovi creati ora nascono già condivisi con codice invito.</p></div>`;
+  }
+  return invite + `<div class="card"><h2>Persone</h2><div class="chips">${g.members.map(m => `<span class="chip">${esc(m.name)}</span>`).join("")}</div>
+  <label>Aggiungi persona</label><input id="newMember" placeholder="Nome">
+  <div class="actions"><button class="primary" onclick="addMember()">Aggiungi</button></div>
+  <p class="muted">Le persone con spese o rimborsi non vengono rimosse, per non perdere lo storico.</p></div>
+  <div class="card"><h2>Gruppo</h2><label>Nome gruppo</label><input id="groupName" value="${esc(g.name)}">
+  <div class="actions"><button onclick="renameGroup()">Salva nome</button>
+  <button onclick="shareSummary()">Condividi riepilogo</button></div>
+  <div class="actions"><button class="warn" onclick="deleteGroup()">${g.cloud ? "Elimina gruppo per tutti" : "Elimina gruppo"}</button></div></div>`;
+}
+
+/* ---------- Modali e azioni ---------- */
+function openModal(html) { document.getElementById("sheet").innerHTML = html; document.getElementById("modal").classList.add("open"); }
+function closeModal() { document.getElementById("modal").classList.remove("open"); editingExpense = null; }
+document.getElementById("modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
+
+function groupForm() {
+  openModal(`<h2>Nuovo gruppo</h2>
+  <label>Nome</label><input id="gfName" placeholder="Es. Viaggio Sicilia">
+  <label>Persone, una per riga o separate da virgola</label>
+  <textarea id="gfMembers" placeholder="Tommaso&#10;Maria&#10;Luca"></textarea>
+  ${CLOUD ? `<p class="muted">Il gruppo nascerà condiviso: riceverai un codice invito da dare agli altri telefoni.</p>` : `<p class="muted">Modalità locale: il gruppo resterà solo su questo telefono.</p>`}
+  <div class="actions"><button onclick="closeModal()">Annulla</button>
+  <button class="primary" id="gfCreate" onclick="createGroup()">Crea gruppo</button></div>`);
+  setTimeout(() => document.getElementById("gfName").focus(), 50);
+}
+async function createGroup() {
+  const name = document.getElementById("gfName").value.trim();
+  const names = document.getElementById("gfMembers").value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+  if (!name) return toast("Scrivi il nome del gruppo");
+  if (names.length < 2) return toast("Servono almeno 2 persone");
+  if (CLOUD) {
+    const btn = document.getElementById("gfCreate"); btn.disabled = true; btn.textContent = "Creo…";
+    const data = await cloudOp("cic_create_group", { p_name: name, p_members: names });
+    if (data === undefined) { btn.disabled = false; btn.textContent = "Crea gruppo"; return; }
+    const g = cloudGroupFromServer(data);
+    db.groups.push(g); save(); closeModal(); openGroup(g.id);
+    toast("Gruppo creato. Codice invito: " + g.inviteCode);
+    view.tab = "gruppo"; render();
+    return;
+  }
+  const g = { id: uid(), name, cloud: false, members: names.map(n => ({ id: uid(), name: n })), expenses: [], payments: [], createdAt: Date.now() };
+  db.groups.push(g); save(); closeModal(); openGroup(g.id); toast("Gruppo creato");
+}
+function joinForm(prefill) {
+  openModal(`<h2>Entra in un gruppo</h2>
+  <p class="small">Inserisci il codice invito che ti ha dato chi ha creato il gruppo. Funziona uguale su Android e iPhone.</p>
+  <label>Codice invito</label><input id="jfCode" placeholder="Es. K7M2QX4P" autocapitalize="characters" autocomplete="off" value="${esc(prefill || "")}">
+  <div class="actions"><button onclick="closeModal()">Annulla</button>
+  <button class="primary" id="jfJoin" onclick="joinGroup()">Entra nel gruppo</button></div>`);
+  setTimeout(() => document.getElementById("jfCode").focus(), 50);
+}
+async function joinGroup() {
+  const code = document.getElementById("jfCode").value.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (code.length < 6) return toast("Codice troppo corto");
+  const btn = document.getElementById("jfJoin"); btn.disabled = true; btn.textContent = "Cerco…";
+  try {
+    const g = await refreshCloudGroup(code);
+    if (!g) { btn.disabled = false; btn.textContent = "Entra nel gruppo"; return toast("Codice non trovato. Controlla le lettere e riprova."); }
+    closeModal(); openGroup(g.id); toast("Sei nel gruppo “" + g.name + "”");
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Entra nel gruppo";
+    toast("Non riesco a collegarmi: " + e.message);
+  }
+}
+async function addMember() {
+  const g = group(), v = document.getElementById("newMember").value.trim();
+  if (!v) return toast("Scrivi un nome");
+  if (g.members.some(m => m.name.toLowerCase() === v.toLowerCase())) return toast("Persona già presente");
+  if (g.cloud) {
+    const data = await cloudOp("cic_add_member", { p_code: g.inviteCode, p_name: v }, "Persona aggiunta");
+    if (data === undefined) return;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+  } else {
+    g.members.push({ id: uid(), name: v }); save(); toast("Persona aggiunta");
+  }
+  render();
+}
+async function renameGroup() {
+  const g = group(), v = document.getElementById("groupName").value.trim();
+  if (!v) return toast("Nome vuoto");
+  if (g.cloud) {
+    const data = await cloudOp("cic_rename_group", { p_code: g.inviteCode, p_name: v }, "Nome salvato");
+    if (data === undefined) return;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+  } else { g.name = v; save(); toast("Nome salvato"); }
+  render();
+}
+async function deleteGroup() {
+  const g = group();
+  const msg = g.cloud
+    ? "Eliminare il gruppo “" + g.name + "” per TUTTI i telefoni collegati? Le spese spariscono ovunque."
+    : "Eliminare il gruppo “" + g.name + "” e tutte le sue spese?";
+  if (!confirm(msg)) return;
+  if (g.cloud) {
+    const data = await cloudOp("cic_delete_group", { p_code: g.inviteCode }, "Gruppo eliminato per tutti");
+    if (data === undefined) return;
+  } else toast("Gruppo eliminato");
+  db.groups = db.groups.filter(x => x.id !== g.id); save(); goHome();
+}
+function leaveGroup() {
+  const g = group();
+  if (!confirm("Uscire dal gruppo “" + g.name + "” solo su questo telefono? Gli altri continueranno a vederlo. Per rientrare servirà il codice " + g.inviteCode + ".")) return;
+  db.groups = db.groups.filter(x => x.id !== g.id); save(); goHome(); toast("Uscito dal gruppo su questo telefono");
+}
+function inviteText(g) {
+  const url = location.origin + location.pathname + "?code=" + encodeURIComponent(g.inviteCode);
+  return "Entra nel gruppo “" + g.name + "” su Conti in Comune.\nApri " + url + "\noppure inserisci il codice invito: " + g.inviteCode;
+}
+async function shareInvite() {
+  const g = group(), text = inviteText(g);
+  if (navigator.share) { try { await navigator.share({ title: "Conti in Comune — " + g.name, text }); return; } catch (e) {} }
+  try { await navigator.clipboard.writeText(text); toast("Invito copiato"); } catch (e) { prompt("Copia l'invito:", text); }
+}
+async function copyInvite() {
+  const g = group();
+  try { await navigator.clipboard.writeText(g.inviteCode); toast("Codice copiato: " + g.inviteCode); }
+  catch (e) { prompt("Copia il codice:", g.inviteCode); }
+}
+
+function expenseForm(id) {
+  const g = group(); editingExpense = id || null;
+  const e = id ? g.expenses.find(x => x.id === id) : null;
+  const participants = e ? Object.keys(e.shares || {}) : g.members.map(m => m.id);
+  const custom = e && e.splitType === "custom";
+  openModal(`<h2>${e ? "Modifica spesa" : "Nuova spesa"}</h2>
+  <label>Descrizione</label><input id="efDesc" placeholder="Es. Cena, benzina, hotel" value="${e ? esc(e.desc) : ""}">
+  <label>Importo in euro</label><input id="efAmount" inputmode="decimal" placeholder="Es. 42,50" value="${e ? (e.amountCents / 100).toFixed(2).replace(".", ",") : ""}">
+  <label>Chi ha pagato</label><select id="efPayer">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+  <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}">
+  <label>Divisione</label><select id="efSplit" onchange="toggleCustom()">
+    <option value="equal" ${!custom ? "selected" : ""}>In parti uguali</option>
+    <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select>
+  <label>Partecipanti</label>
+  ${g.members.map(m => `<div class="check"><input type="checkbox" class="efPart" value="${m.id}" ${participants.includes(m.id) ? "checked" : ""}>
+    <span class="grow">${esc(m.name)}</span>
+    <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="€ quota" style="display:${custom ? "block" : "none"}"
+      value="${custom && e.shares[m.id] !== undefined ? (e.shares[m.id] / 100).toFixed(2).replace(".", ",") : ""}"></div>`).join("")}
+  <p class="muted">Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.</p>
+  <div class="actions"><button onclick="closeModal()">Annulla</button>
+  <button class="primary" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi spesa"}</button></div>`);
+}
+function toggleCustom() {
+  const custom = document.getElementById("efSplit").value === "custom";
+  document.querySelectorAll(".efQuote").forEach(x => x.style.display = custom ? "block" : "none");
+}
+async function saveExpense() {
+  const g = group();
+  const desc = document.getElementById("efDesc").value.trim();
+  const amount = parseMoney(document.getElementById("efAmount").value);
+  const payerId = document.getElementById("efPayer").value;
+  const date = document.getElementById("efDate").value || today();
+  const splitType = document.getElementById("efSplit").value;
+  const ids = [...document.querySelectorAll(".efPart:checked")].map(x => x.value);
+  if (!desc) return toast("Scrivi la descrizione");
+  if (!isFinite(amount) || amount <= 0) return toast("Importo non valido");
+  if (!ids.length) return toast("Scegli almeno un partecipante");
+  let shares;
+  if (splitType === "equal") shares = equalShares(amount, ids);
+  else {
+    shares = {}; let sum = 0;
+    for (const id of ids) {
+      const q = parseMoney(document.querySelector(`.efQuote[data-id="${id}"]`).value);
+      if (!isFinite(q) || q < 0) return toast("Quota non valida per " + memberName(g, id));
+      shares[id] = q; sum += q;
+    }
+    if (sum !== amount) return toast("Le quote sommano " + eur(sum) + ", devono fare " + eur(amount));
+  }
+  const expenseId = editingExpense || uid();
+  if (g.cloud) {
+    const data = await cloudOp("cic_upsert_expense", {
+      p_code: g.inviteCode,
+      p_expense: { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares }
+    }, editingExpense ? "Spesa modificata" : "Spesa aggiunta");
+    if (data === undefined) return;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+  } else {
+    if (editingExpense) {
+      const e = g.expenses.find(x => x.id === editingExpense);
+      Object.assign(e, { desc, amountCents: amount, payerId, date, splitType, shares });
+      toast("Spesa modificata");
+    } else {
+      g.expenses.push({ id: expenseId, desc, amountCents: amount, payerId, date, splitType, shares, createdAt: Date.now() });
+      toast("Spesa aggiunta");
+    }
+    save();
+  }
+  closeModal(); view.tab = "spese"; render();
+}
+async function deleteExpense(id) {
+  const g = group(), e = g.expenses.find(x => x.id === id);
+  if (!confirm("Eliminare la spesa “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
+  if (g.cloud) {
+    const data = await cloudOp("cic_delete_expense", { p_code: g.inviteCode, p_expense_id: id }, "Spesa eliminata");
+    if (data === undefined) return;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+  } else {
+    g.expenses = g.expenses.filter(x => x.id !== id); save(); toast("Spesa eliminata");
+  }
+  render();
+}
+async function addPaymentRecord(g, fromId, toId, amount, date, note) {
+  if (g.cloud) {
+    const data = await cloudOp("cic_add_payment", {
+      p_code: g.inviteCode,
+      p_payment: { id: uid(), from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "" }
+    }, "Rimborso registrato");
+    if (data === undefined) return false;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+    return true;
+  }
+  g.payments.push({ id: uid(), fromId, toId, amountCents: amount, date, note: note || "", createdAt: Date.now() });
+  save(); toast("Rimborso registrato");
+  return true;
+}
+async function markPaid(i) {
+  const g = group(), s = settlements(g)[i]; if (!s) return;
+  if (await addPaymentRecord(g, s.fromId, s.toId, s.amountCents, today(), "")) render();
+}
+function paymentForm() {
+  const g = group();
+  openModal(`<h2>Registra pagamento</h2>
+  <label>Chi paga</label><select id="pfFrom">${g.members.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}</select>
+  <label>Chi riceve</label><select id="pfTo">${g.members.map((m, i) => `<option value="${m.id}" ${i === 1 ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+  <label>Importo in euro</label><input id="pfAmount" inputmode="decimal" placeholder="Es. 20,00">
+  <label>Data</label><input id="pfDate" type="date" value="${today()}">
+  <label>Nota facoltativa</label><input id="pfNote" placeholder="Es. contanti, bonifico">
+  <div class="actions"><button onclick="closeModal()">Annulla</button>
+  <button class="primary" onclick="savePayment()">Registra</button></div>`);
+}
+async function savePayment() {
+  const g = group();
+  const fromId = document.getElementById("pfFrom").value, toId = document.getElementById("pfTo").value;
+  const amount = parseMoney(document.getElementById("pfAmount").value);
+  if (fromId === toId) return toast("Chi paga e chi riceve devono essere diversi");
+  if (!isFinite(amount) || amount <= 0) return toast("Importo non valido");
+  const ok = await addPaymentRecord(g, fromId, toId, amount,
+    document.getElementById("pfDate").value || today(),
+    document.getElementById("pfNote").value.trim());
+  if (ok) { closeModal(); view.tab = "saldi"; render(); }
+}
+async function deletePayment(id) {
+  const g = group();
+  if (!confirm("Eliminare questo rimborso dallo storico" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
+  if (g.cloud) {
+    const data = await cloudOp("cic_delete_payment", { p_code: g.inviteCode, p_payment_id: id }, "Rimborso eliminato");
+    if (data === undefined) return;
+    await refreshCloudGroup(g.inviteCode).catch(() => {});
+  } else {
+    g.payments = g.payments.filter(x => x.id !== id); save(); toast("Rimborso eliminato");
+  }
+  render();
+}
+function summaryText(g) {
+  const b = balances(g), s = settlements(g);
+  const total = g.expenses.reduce((x, e) => x + e.amountCents, 0);
+  let t = "Conti in Comune — " + g.name + "\nTotale spese: " + eur(total) + "\n\nSaldi:\n";
+  g.members.forEach(m => {
+    const v = b[m.id] || 0;
+    t += "• " + m.name + ": " + (v > 0 ? "deve ricevere " + eur(v) : v < 0 ? "deve dare " + eur(-v) : "in pari") + "\n";
+  });
+  t += "\nRimborsi per pareggiare:\n";
+  t += s.length ? s.map(x => "• " + memberName(g, x.fromId) + " → " + memberName(g, x.toId) + ": " + eur(x.amountCents)).join("\n") : "• Tutti in pari";
+  t += "\n\nSpese:\n";
+  t += g.expenses.length ? [...g.expenses].sort((a, b2) => (a.date || "").localeCompare(b2.date || ""))
+    .map(e => "• " + fmtDate(e.date) + " " + e.desc + ": " + eur(e.amountCents) + " pagati da " + memberName(g, e.payerId)).join("\n") : "• Nessuna spesa";
+  if (g.cloud) t += "\n\nCodice invito gruppo: " + g.inviteCode;
+  return t;
+}
+async function shareSummary() {
+  const g = group(), text = summaryText(g);
+  if (navigator.share) { try { await navigator.share({ title: g.name, text }); return; } catch (e) {} }
+  try { await navigator.clipboard.writeText(text); toast("Riepilogo copiato"); } catch (e) { prompt("Copia il riepilogo:", text); }
+}
+
+/* ---------- Avvio, invito da link, aggiornamento automatico ---------- */
+render();
+(function init() {
+  const params = new URLSearchParams(location.search);
+  const code = (params.get("code") || "").trim().toUpperCase();
+  if (code && CLOUD) {
+    const known = db.groups.find(g => g.cloud && g.inviteCode === code);
+    if (known) openGroup(known.id);
+    else joinForm(code);
+    history.replaceState(null, "", location.pathname);
+  }
+  if (CLOUD) {
+    refreshAllCloud(true);
+    setInterval(() => { if (!document.hidden) refreshAllCloud(true); }, 20000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAllCloud(true); });
+    window.addEventListener("focus", () => refreshAllCloud(true));
+    window.addEventListener("online", () => refreshAllCloud(true));
+  }
+  if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  }
+})();

@@ -1,0 +1,334 @@
+-- ============================================================
+-- Conti in Comune — setup Supabase (piano gratuito)
+-- Incolla TUTTO questo file in Supabase > SQL Editor e premi Run.
+-- Puoi rieseguirlo: usa "if not exists" / "create or replace".
+--
+-- Modello di sicurezza:
+-- - Le tabelle hanno RLS attiva e NESSUNA policy per il ruolo anon:
+--   con la anon key pubblica non si può leggere né scrivere
+--   direttamente nelle tabelle, né elencare i gruppi.
+-- - Si accede solo tramite le funzioni cic_* qui sotto, che
+--   richiedono il codice invito del gruppo (8 caratteri).
+--   Il codice funziona come una password condivisa del gruppo:
+--   chi lo conosce può vedere e modificare quel gruppo.
+-- - Non c'è un account personale: chiunque abbia il codice è
+--   "dentro". Condividi il codice solo con le persone del gruppo.
+-- ============================================================
+
+create extension if not exists pgcrypto;
+
+create table if not exists public.cic_groups (
+  id uuid primary key default gen_random_uuid(),
+  invite_code text not null unique,
+  name text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.cic_members (
+  id uuid primary key default gen_random_uuid(),
+  group_id uuid not null references public.cic_groups(id) on delete cascade,
+  name text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.cic_expenses (
+  id uuid primary key,
+  group_id uuid not null references public.cic_groups(id) on delete cascade,
+  description text not null,
+  amount_cents integer not null check (amount_cents > 0),
+  payer_id uuid not null references public.cic_members(id),
+  expense_date date not null,
+  split_type text not null default 'equal' check (split_type in ('equal','custom')),
+  shares jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.cic_payments (
+  id uuid primary key,
+  group_id uuid not null references public.cic_groups(id) on delete cascade,
+  from_id uuid not null references public.cic_members(id),
+  to_id uuid not null references public.cic_members(id),
+  amount_cents integer not null check (amount_cents > 0),
+  payment_date date not null,
+  note text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists cic_members_group_idx  on public.cic_members(group_id);
+create index if not exists cic_expenses_group_idx on public.cic_expenses(group_id);
+create index if not exists cic_payments_group_idx on public.cic_payments(group_id);
+
+-- Tabelle chiuse all'accesso diretto anonimo/autenticato.
+alter table public.cic_groups   enable row level security;
+alter table public.cic_members  enable row level security;
+alter table public.cic_expenses enable row level security;
+alter table public.cic_payments enable row level security;
+revoke all on public.cic_groups, public.cic_members,
+              public.cic_expenses, public.cic_payments
+  from anon, authenticated;
+
+-- ---------- Funzioni di supporto ----------
+
+create or replace function public.cic_group_id(p_code text)
+returns uuid
+language sql
+security definer
+set search_path = public
+as $$
+  select id from public.cic_groups
+  where invite_code = upper(trim(p_code));
+$$;
+
+create or replace function public.cic_group_json(p_group_id uuid)
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'id', g.id,
+    'name', g.name,
+    'invite_code', g.invite_code,
+    'created_at', g.created_at,
+    'members', coalesce((
+      select jsonb_agg(jsonb_build_object('id', m.id, 'name', m.name)
+                       order by m.created_at)
+      from public.cic_members m where m.group_id = g.id), '[]'::jsonb),
+    'expenses', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'id', e.id, 'description', e.description,
+               'amount_cents', e.amount_cents, 'payer_id', e.payer_id,
+               'expense_date', e.expense_date, 'split_type', e.split_type,
+               'shares', e.shares, 'created_at', e.created_at)
+             order by e.created_at)
+      from public.cic_expenses e where e.group_id = g.id), '[]'::jsonb),
+    'payments', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'id', p.id, 'from_id', p.from_id, 'to_id', p.to_id,
+               'amount_cents', p.amount_cents, 'payment_date', p.payment_date,
+               'note', p.note, 'created_at', p.created_at)
+             order by p.created_at)
+      from public.cic_payments p where p.group_id = g.id), '[]'::jsonb)
+  )
+  from public.cic_groups g where g.id = p_group_id;
+$$;
+
+-- ---------- API usata dall'app ----------
+
+create or replace function public.cic_create_group(p_name text, p_members text[])
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_code text;
+  v_group_id uuid;
+  v_name text;
+  -- alfabeto senza caratteri ambigui (niente 0/O, 1/I/L)
+  v_alphabet constant text := 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  i int;
+begin
+  if coalesce(trim(p_name), '') = '' then
+    raise exception 'Nome gruppo vuoto';
+  end if;
+  if p_members is null or array_length(p_members, 1) < 2 then
+    raise exception 'Servono almeno 2 persone';
+  end if;
+  loop
+    v_code := '';
+    for i in 1..8 loop
+      v_code := v_code || substr(v_alphabet, 1 + floor(random() * length(v_alphabet))::int, 1);
+    end loop;
+    exit when not exists (select 1 from public.cic_groups where invite_code = v_code);
+  end loop;
+  insert into public.cic_groups (invite_code, name)
+  values (v_code, trim(p_name))
+  returning id into v_group_id;
+  foreach v_name in array p_members loop
+    if coalesce(trim(v_name), '') <> '' then
+      insert into public.cic_members (group_id, name) values (v_group_id, trim(v_name));
+    end if;
+  end loop;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_get_group(p_code text)
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select public.cic_group_json(public.cic_group_id(p_code));
+$$;
+
+create or replace function public.cic_add_member(p_code text, p_name text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if coalesce(trim(p_name), '') = '' then raise exception 'Nome vuoto'; end if;
+  if exists (select 1 from public.cic_members
+             where group_id = v_group_id and lower(name) = lower(trim(p_name))) then
+    raise exception 'Persona già presente';
+  end if;
+  insert into public.cic_members (group_id, name) values (v_group_id, trim(p_name));
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_rename_group(p_code text, p_name text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if coalesce(trim(p_name), '') = '' then raise exception 'Nome vuoto'; end if;
+  update public.cic_groups set name = trim(p_name) where id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_delete_group(p_code text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  delete from public.cic_groups where id = v_group_id;
+  return true;
+end;
+$$;
+
+create or replace function public.cic_upsert_expense(p_code text, p_expense jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_group_id uuid := public.cic_group_id(p_code);
+  v_payer uuid := (p_expense->>'payer_id')::uuid;
+  v_key text;
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if not exists (select 1 from public.cic_members
+                 where id = v_payer and group_id = v_group_id) then
+    raise exception 'Chi ha pagato non è nel gruppo';
+  end if;
+  for v_key in select jsonb_object_keys(coalesce(p_expense->'shares', '{}'::jsonb)) loop
+    if not exists (select 1 from public.cic_members
+                   where id = v_key::uuid and group_id = v_group_id) then
+      raise exception 'Un partecipante non è nel gruppo';
+    end if;
+  end loop;
+  insert into public.cic_expenses
+    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares)
+  values (
+    (p_expense->>'id')::uuid,
+    v_group_id,
+    p_expense->>'description',
+    (p_expense->>'amount_cents')::integer,
+    v_payer,
+    (p_expense->>'expense_date')::date,
+    coalesce(p_expense->>'split_type', 'equal'),
+    coalesce(p_expense->'shares', '{}'::jsonb)
+  )
+  on conflict (id) do update set
+    description  = excluded.description,
+    amount_cents = excluded.amount_cents,
+    payer_id     = excluded.payer_id,
+    expense_date = excluded.expense_date,
+    split_type   = excluded.split_type,
+    shares       = excluded.shares,
+    updated_at   = now()
+  where public.cic_expenses.group_id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_delete_expense(p_code text, p_expense_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  delete from public.cic_expenses
+  where id = p_expense_id and group_id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_add_payment(p_code text, p_payment jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if not exists (select 1 from public.cic_members
+                 where id = (p_payment->>'from_id')::uuid and group_id = v_group_id)
+     or not exists (select 1 from public.cic_members
+                 where id = (p_payment->>'to_id')::uuid and group_id = v_group_id) then
+    raise exception 'Persona non nel gruppo';
+  end if;
+  insert into public.cic_payments
+    (id, group_id, from_id, to_id, amount_cents, payment_date, note)
+  values (
+    (p_payment->>'id')::uuid,
+    v_group_id,
+    (p_payment->>'from_id')::uuid,
+    (p_payment->>'to_id')::uuid,
+    (p_payment->>'amount_cents')::integer,
+    (p_payment->>'payment_date')::date,
+    coalesce(p_payment->>'note', '')
+  )
+  on conflict (id) do nothing;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+create or replace function public.cic_delete_payment(p_code text, p_payment_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  delete from public.cic_payments
+  where id = p_payment_id and group_id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+-- Solo le funzioni API sono chiamabili con la anon key.
+revoke all on function public.cic_group_id(text)    from public, anon, authenticated;
+revoke all on function public.cic_group_json(uuid)  from public, anon, authenticated;
+grant execute on function public.cic_create_group(text, text[])   to anon, authenticated;
+grant execute on function public.cic_get_group(text)              to anon, authenticated;
+grant execute on function public.cic_add_member(text, text)       to anon, authenticated;
+grant execute on function public.cic_rename_group(text, text)     to anon, authenticated;
+grant execute on function public.cic_delete_group(text)           to anon, authenticated;
+grant execute on function public.cic_upsert_expense(text, jsonb)  to anon, authenticated;
+grant execute on function public.cic_delete_expense(text, uuid)   to anon, authenticated;
+grant execute on function public.cic_add_payment(text, jsonb)     to anon, authenticated;
+grant execute on function public.cic_delete_payment(text, uuid)   to anon, authenticated;

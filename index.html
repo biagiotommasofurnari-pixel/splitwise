@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Conti in Comune</title>
+<meta name="description" content="Spese di gruppo condivise tra Android e iPhone, gratuite e senza account.">
+<meta name="theme-color" content="#176b4d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Conti in Comune">
+<style>
+:root{--green:#176b4d;--bg:#f4f6f3;--card:#fff;--ink:#17211b;--muted:#68766d;--line:#e2e8e3;--red:#b3261e;--radius:16px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:16px}
+header{background:var(--green);color:#fff;padding:calc(18px + env(safe-area-inset-top)) 16px 14px;position:sticky;top:0;z-index:5;box-shadow:0 2px 10px rgba(0,0,0,.15)}
+header h1{margin:0;font-size:23px}header p{margin:3px 0 0;opacity:.88;font-size:13px}
+main{padding:14px 14px 96px;max-width:760px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin:0 0 12px;box-shadow:0 1px 4px rgba(0,0,0,.05)}
+.group{cursor:pointer}.group:active{background:#eef6f1}
+.row{display:flex;align-items:center;gap:10px}.grow{flex:1;min-width:0}
+h2{font-size:19px;margin:4px 0 8px}h3{font-size:16px;margin:16px 0 8px}
+.muted{color:var(--muted);font-size:13px}.small{font-size:13px}
+.money{font-weight:700;white-space:nowrap}.pos{color:var(--green)}.neg{color:var(--red)}
+button{font:inherit;border:0;border-radius:12px;padding:11px 14px;background:#e8efe9;color:var(--ink);cursor:pointer}
+button.primary{background:var(--green);color:#fff;font-weight:700}
+button.warn{background:#fdecea;color:var(--red)}
+button.ghost{background:transparent;color:var(--green);font-weight:700;padding:8px}
+button:disabled{opacity:.55}
+button:active{transform:scale(.98)}
+.fab{position:fixed;right:16px;bottom:calc(18px + env(safe-area-inset-bottom));background:var(--green);color:#fff;font-weight:800;border-radius:999px;padding:15px 20px;box-shadow:0 6px 18px rgba(0,0,0,.25);z-index:6}
+label{display:block;font-size:13px;font-weight:700;color:var(--muted);margin:12px 0 5px}
+input,select,textarea{width:100%;font:inherit;padding:12px;border:1px solid #cbd6cd;border-radius:12px;background:#fff;color:var(--ink)}
+textarea{min-height:74px}
+.chips{display:flex;flex-wrap:wrap;gap:7px;margin:8px 0}
+.chip{background:#e8efe9;border-radius:999px;padding:6px 11px;font-size:14px}
+.check{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid var(--line);border-radius:12px;margin:7px 0;background:#fff}
+.check input{width:auto;transform:scale(1.25)}
+.check .amt{width:110px;padding:8px}
+.tabs{display:flex;gap:7px;margin:12px 0;overflow-x:auto}
+.tabs button{white-space:nowrap}.tabs button.on{background:var(--green);color:#fff;font-weight:700}
+.item{border-top:1px solid var(--line);padding:12px 0}.item:first-of-type{border-top:0}
+.empty{text-align:center;color:var(--muted);padding:26px 10px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:20;display:none;align-items:flex-end}
+.modal.open{display:flex}
+.sheet{background:#fff;width:100%;max-height:92vh;overflow:auto;border-radius:22px 22px 0 0;padding:18px 16px calc(26px + env(safe-area-inset-bottom))}
+@media(min-width:640px){.modal{align-items:center;justify-content:center}.sheet{max-width:560px;border-radius:22px}}
+.actions{display:flex;gap:9px;margin-top:16px;flex-wrap:wrap}.actions button{flex:1;min-width:130px}
+.avatar{width:42px;height:42px;border-radius:50%;background:var(--green);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;flex:none}
+.toast{position:fixed;left:50%;bottom:86px;transform:translateX(-50%);background:#17211b;color:#fff;padding:10px 16px;border-radius:999px;z-index:30;display:none;max-width:92vw;text-align:center}
+.banner{border-radius:var(--radius);padding:12px 14px;margin:0 0 12px;font-size:14px}
+.banner.cloud{background:#e6f3ec;border:1px solid #bcdcc9}
+.banner.local{background:#fff4d6;border:1px solid #ecd28a}
+.code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:22px;font-weight:800;letter-spacing:2px;text-align:center;background:#eef6f1;border:1px dashed var(--green);border-radius:12px;padding:12px;margin:8px 0}
+.badge{display:inline-block;font-size:11px;font-weight:800;border-radius:999px;padding:2px 8px;vertical-align:middle}
+.badge.cloud{background:#dcefe4;color:var(--green)}.badge.local{background:#f3e3ae;color:#6b5200}
+</style>
+</head>
+<body>
+<header><h1 id="title">Conti in Comune</h1><p id="subtitle">Spese di gruppo, senza account e senza costi</p></header>
+<main id="app"></main>
+<button class="fab" id="fab">+ Gruppo</button>
+<div class="modal" id="modal"><div class="sheet" id="sheet"></div></div>
+<div class="toast" id="toast"></div>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
