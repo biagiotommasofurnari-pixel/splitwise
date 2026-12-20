@@ -165,7 +165,12 @@ async function compressReceipt(file) {
 /* ---------- Lettura automatica scontrino (OCR sul dispositivo) ---------- */
 let ocrToken = 0;
 function parseReceiptText(text) {
-  const raw = String(text || "");
+  // Normalizza le confusioni OCR più comuni senza stravolgere il testo.
+  const raw = String(text || "")
+    .replace(/[€£]/g, "€")
+    .replace(/\bT[O0]TALE\b/gi, "TOTALE")
+    .replace(/\bIMP[O0]RT[O0]\b/gi, "IMPORTO")
+    .replace(/(\d)\s*[-–—]\s*(\d{1,2})\s*[-–—]\s*(\d{4}|\d{2})\b/g, "$1-$2-$3");
   const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const amountRe = /(?:€|EUR)?\s*(\d{1,3}(?:[.\s]\d{3})+|\d+)[,.](\d{2})\b/g;
   function amountsIn(line) {
@@ -176,27 +181,30 @@ function parseReceiptText(text) {
     }
     return out;
   }
-  const excluded = /\b(iva|subtotale|sub totale|resto|contanti|contante|sconto|punti|saldo punti|imponibile|aliquota)\b/i;
+  const excluded = /\b(iva|subtotale|sub totale|resto|contanti|contante|sconto|punti|saldo punti|imponibile|aliquota|di cui)\b/i;
   let best = null;
   lines.forEach((line, i) => {
     const low = line.toLowerCase();
     let score = 0;
-    if (/totale\s*(complessivo|generale|documento|scontrino)?/.test(low) && !/sub/.test(low)) score = 100;
-    else if (/da\s+pagare|totale\s+da\s+pagare/.test(low)) score = 95;
+    if (/totale\s*(complessivo|generale|documento|scontrino)/.test(low)) score = 110;
+    else if (/importo\s+pagato|pagato\s*[:€]/.test(low)) score = 105;
+    else if (/da\s+pagare|totale\s+da\s+pagare/.test(low)) score = 100;
+    else if (/\btotale\b/.test(low) && !/sub/.test(low)) score = 95;
     else if (/\btot\.?\b/.test(low)) score = 80;
     else if (/\bimporto\b/.test(low) && !excluded.test(low)) score = 70;
     else if (/pagamento|pagato|carta|bancomat/.test(low) && !excluded.test(low)) score = 40;
-    if (excluded.test(low) && score < 95) return;
+    if (excluded.test(low) && score < 100) return;
     let cands = amountsIn(line);
     if (!cands.length && score >= 70 && lines[i + 1]) cands = amountsIn(lines[i + 1]);
+    if (!cands.length && score >= 95 && lines[i - 1]) cands = amountsIn(lines[i - 1]);
     cands.forEach(cents => {
-      const s = score || (line.includes("€") ? 10 : 1);
-      if (!best || s > best.score || (s === best.score && cents > best.cents))
-        best = { cents, score: s };
+      const sc = score || (line.includes("€") ? 10 : 1);
+      if (!best || sc > best.score || (sc === best.score && cents > best.cents))
+        best = { cents, score: sc };
     });
   });
-  // Senza parola chiave affidabile accettiamo solo un importo con € evidente.
   const amountCents = best && best.score >= 10 ? best.cents : null;
+  const amountScore = amountCents ? best.score : 0;
   let date = null;
   const months = { gen:1, feb:2, mar:3, apr:4, mag:5, giu:6, lug:7, ago:8, set:9, ott:10, nov:11, dic:12 };
   function validDate(d, m, y) {
@@ -206,13 +214,39 @@ function parseReceiptText(text) {
     if (dt.getUTCDate() !== d || dt.getUTCMonth() !== m - 1) return null;
     return y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0");
   }
-  let dm = raw.match(/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})\b/);
-  if (dm) date = validDate(+dm[1], +dm[2], +dm[3]);
-  if (!date) {
+  // Tutte le date plausibili: preferisci la più recente non futura (oltre 1 giorno).
+  const dateCands = [];
+  const dre = /\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})\b/g;
+  let dm;
+  while ((dm = dre.exec(raw))) { const v = validDate(+dm[1], +dm[2], +dm[3]); if (v) dateCands.push(v); }
+  if (!dateCands.length) {
     dm = raw.match(/\b(\d{1,2})\s+(gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*\.?\s+(\d{4}|\d{2})\b/i);
-    if (dm) date = validDate(+dm[1], months[dm[2].toLowerCase()], +dm[3]);
+    if (dm) { const v = validDate(+dm[1], months[dm[2].toLowerCase()], +dm[3]); if (v) dateCands.push(v); }
   }
-  return { amountCents, date };
+  if (dateCands.length) {
+    const limit = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    const past = dateCands.filter(d => d <= limit).sort();
+    date = past.length ? past[past.length - 1] : dateCands.sort()[0];
+  }
+  return { amountCents, amountScore, date };
+}
+// Punteggio per scegliere l'orientamento migliore tra più letture OCR.
+function scoreOcrResult(r) {
+  if (!r) return -1;
+  const f = r.found || {};
+  let s = 0;
+  if (f.amountCents) s += 100 + Math.min(f.amountScore || 0, 110);
+  if (f.date) s += 80;
+  s += Math.max(0, Math.min(100, r.confidence || 0)) * 0.5;
+  const t = String(r.text || "").toLowerCase();
+  if (/totale|importo|scontrino|documento/.test(t)) s += 20;
+  s += Math.min(t.replace(/[^a-zà-ù]/g, "").length, 400) / 40;
+  return s;
+}
+function chooseBestOcrResult(results) {
+  let best = null;
+  (results || []).forEach(r => { if (!best || scoreOcrResult(r) > scoreOcrResult(best)) best = r; });
+  return best;
 }
 function setOcrStatus(msg) {
   const el = document.getElementById("efOcrStatus");
@@ -230,16 +264,81 @@ function loadTesseract() {
   });
   return tesseractLoading;
 }
+// Prepara varianti ruotate e migliorate per l'OCR: scala di grigi,
+// contrasto allungato, upscale del testo piccolo. Niente threshold duro.
+async function makeOcrVariants(file) {
+  let img = await createImageBitmap(file).catch(() => null);
+  let w, h;
+  if (img) { w = img.width; h = img.height; }
+  else {
+    img = await new Promise((res, rej) => {
+      const i = new Image(); const u = URL.createObjectURL(file);
+      i.onload = () => { URL.revokeObjectURL(u); res(i); };
+      i.onerror = rej; i.src = u;
+    });
+    w = img.naturalWidth; h = img.naturalHeight;
+  }
+  // Foto orizzontale: lo scontrino è quasi certamente girato di lato.
+  const angles = w > h ? [90, 270, 0, 180] : [0, 90, 270, 180];
+  return angles.map(angle => {
+    const swap = angle === 90 || angle === 270;
+    const scale = Math.min(2.2, 2200 / Math.max(w, h));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round((swap ? h : w) * scale));
+    canvas.height = Math.max(1, Math.round((swap ? w : h) * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(angle * Math.PI / 180);
+    ctx.drawImage(img, -w * scale / 2, -h * scale / 2, w * scale, h * scale);
+    try {
+      const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = id.data;
+      let lo = 255, hi = 0;
+      for (let i = 0; i < d.length; i += 16) {
+        const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        if (g < lo) lo = g; if (g > hi) hi = g;
+      }
+      const range = Math.max(1, hi - lo);
+      for (let i = 0; i < d.length; i += 4) {
+        let g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        g = Math.max(0, Math.min(255, (g - lo) * 255 / range));
+        // Threshold molto leggero: scurisce solo i grigi già scuri.
+        if (g < 140) g = g * 0.75;
+        d[i] = d[i + 1] = d[i + 2] = g;
+      }
+      ctx.putImageData(id, 0, 0);
+    } catch (e) { /* preprocessing facoltativo */ }
+    return { angle, canvas };
+  });
+}
 async function readReceiptOcr(file, token) {
   setOcrStatus("Lettura scontrino in corso… puoi intanto compilare a mano.");
   try {
     const T = await loadTesseract();
-    const { data } = await T.recognize(file, "ita", {
-      logger: m => { if (token === ocrToken && m.status === "recognizing text")
-        setOcrStatus("Lettura scontrino in corso… " + Math.round((m.progress || 0) * 100) + "%"); }
-    });
+    const variants = await makeOcrVariants(file).catch(() => [{ angle: 0, canvas: file }]);
+    const results = [];
+    for (let i = 0; i < variants.length; i++) {
+      if (token !== ocrToken) return;
+      const v = variants[i];
+      setOcrStatus("Lettura scontrino in corso… " + (i + 1) + "/" + variants.length +
+                   (v.angle ? " (provo a girarlo)" : "") + " — puoi intanto compilare a mano.");
+      try {
+        const { data } = await T.recognize(v.canvas, "ita", {
+          logger: m => { if (token === ocrToken && m.status === "recognizing text")
+            setOcrStatus("Lettura scontrino in corso… " + (i + 1) + "/" + variants.length +
+                         " · " + Math.round((m.progress || 0) * 100) + "%"); }
+        });
+        const found = parseReceiptText(data && data.text);
+        results.push({ angle: v.angle, text: data && data.text, confidence: data && data.confidence, found });
+        // Risultato già convincente: non serve provare gli altri orientamenti.
+        if (found.amountCents && found.amountScore >= 95 && found.date &&
+            (data.confidence || 0) >= 55) break;
+      } catch (e) { /* prova il prossimo orientamento */ }
+    }
     if (token !== ocrToken) return;
-    const found = parseReceiptText(data && data.text);
+    const best = chooseBestOcrResult(results);
+    const found = best ? best.found : { amountCents: null, date: null };
     const amtEl = document.getElementById("efAmount");
     const dateEl = document.getElementById("efDate");
     if (!amtEl || !dateEl) return;
@@ -268,13 +367,15 @@ async function readReceiptOcr(file, token) {
     else if (found.amountCents || found.date)
       setOcrStatus("Ho letto qualcosa dallo scontrino ma ho lasciato i tuoi valori: controlla importo e data.");
     else
-      setOcrStatus("Non sono riuscito a leggere importo e data: inseriscili a mano.");
+      setOcrStatus("Non sono riuscito a leggere importo e data: inseriscili a mano. " +
+                   "Aiuta fotografare lo scontrino dritto, ben illuminato e da vicino.");
   } catch (e) {
     if (token === ocrToken)
       setOcrStatus("Lettura automatica non riuscita (serve internet la prima volta): inserisci importo e data a mano.");
   }
 }
-if (typeof module !== "undefined" && module.exports) module.exports = { parseReceiptText };
+if (typeof module !== "undefined" && module.exports)
+  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult };
 async function onReceiptFile(input) {
   const file = input.files && input.files[0];
   input.value = "";
