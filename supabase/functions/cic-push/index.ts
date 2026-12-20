@@ -1,4 +1,4 @@
-// Conti in Comune — Edge Function "cic-push"
+// GoFifty — Edge Function "cic-push"
 // Invia una notifica Web Push agli altri dispositivi del gruppo quando
 // viene creata una spesa o un rimborso.
 //
@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
   const group = g.data[0];
 
   // La voce deve esistere davvero in quel gruppo; testo costruito dal DB.
-  let title = "Conti in Comune — " + group.name;
+  let title = "GoFifty — " + group.name;
   let body = "";
   if (kind === "expense") {
     const e = await rest("cic_expenses?id=eq." + itemId + "&group_id=eq." + group.id +

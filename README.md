@@ -1,4 +1,4 @@
-# Conti in Comune — versione web sincronizzata
+# GoFifty — versione web sincronizzata
 
 App tipo Splitwise, gratuita, in italiano, senza account e senza opzioni a
 pagamento. Si apre dal browser su **Android e iPhone**, si aggiunge alla
@@ -101,7 +101,7 @@ notifiche push: l'avviso compare solo aprendo o aggiornando l'app.
      ```bash
      git init
      git add .
-     git commit -m "Conti in Comune web"
+     git commit -m "GoFifty web"
      git branch -M main
      git remote add origin https://github.com/TUO-USERNAME/conti-in-comune.git
      git push -u origin main

@@ -1,5 +1,5 @@
 "use strict";
-/* Conti in Comune — versione web sincronizzata.
+/* GoFifty — versione web sincronizzata.
    - Se config.js contiene URL e anon key Supabase: i gruppi nuovi sono
      condivisi (codice invito), sincronizzati tra Android e iPhone.
    - Se config.js è vuoto: modalità locale, dati solo su questo telefono.
@@ -255,7 +255,7 @@ function pushCardHtml(){
   if (!VAPID_PUBLIC) {
     body = `<p class="small">Notifiche non ancora configurate.</p>`;
   } else if (isIOS() && !isStandalone()) {
-    body = `<p class="small">Su iPhone le notifiche funzionano solo con l'app aggiunta alla schermata Home (iOS 16.4 o successivo): tocca <b>Condividi → Aggiungi alla schermata Home</b>, poi apri Conti in Comune dall'icona e attiva le notifiche da lì.</p>`;
+    body = `<p class="small">Su iPhone le notifiche funzionano solo con l'app aggiunta alla schermata Home (iOS 16.4 o successivo): tocca <b>Condividi → Aggiungi alla schermata Home</b>, poi apri GoFifty dall'icona e attiva le notifiche da lì.</p>`;
   } else if (!pushSupported()) {
     body = `<p class="small">Questo browser non supporta le notifiche push. Su Android usa Chrome e aggiungi l'app alla schermata Home; su iPhone serve iOS 16.4+ e l'app in schermata Home.</p>`;
   } else if (Notification.permission === "denied") {
@@ -858,7 +858,7 @@ function statusBanner() {
 function render() {
   const app = document.getElementById("app"), fab = document.getElementById("fab");
   if (view.name === "home") {
-    document.getElementById("title").textContent = "Conti in Comune";
+    document.getElementById("title").textContent = "GoFifty";
     document.getElementById("subtitle").textContent = CLOUD ? "Spese di gruppo sincronizzate, senza account" : "Spese di gruppo, senza account e senza costi";
     fab.textContent = "+ Gruppo"; fab.onclick = () => groupForm();
     let html = statusBanner() + pushCardHtml();
@@ -1094,11 +1094,11 @@ function leaveGroup() {
 }
 function inviteText(g) {
   const url = location.origin + location.pathname + "?code=" + encodeURIComponent(g.inviteCode);
-  return "Entra nel gruppo “" + g.name + "” su Conti in Comune.\nApri " + url + "\noppure inserisci il codice invito: " + g.inviteCode;
+  return "Entra nel gruppo “" + g.name + "” su GoFifty.\nApri " + url + "\noppure inserisci il codice invito: " + g.inviteCode;
 }
 async function shareInvite() {
   const g = group(), text = inviteText(g);
-  if (navigator.share) { try { await navigator.share({ title: "Conti in Comune — " + g.name, text }); return; } catch (e) {} }
+  if (navigator.share) { try { await navigator.share({ title: "GoFifty — " + g.name, text }); return; } catch (e) {} }
   try { await navigator.clipboard.writeText(text); toast("Invito copiato"); } catch (e) { prompt("Copia l'invito:", text); }
 }
 async function copyInvite() {
@@ -1416,7 +1416,7 @@ async function doConvert(){
 function summaryText(g) {
   const b = balances(g), s = settlements(g);
   const total = g.expenses.reduce((x, e) => x + e.amountCents, 0);
-  let t = "Conti in Comune — " + g.name + " (conti in " + baseCurrency(g) + ")\nTotale spese: " + money(total,g) + "\n\nSaldi:\n";
+  let t = "GoFifty — " + g.name + " (conti in " + baseCurrency(g) + ")\nTotale spese: " + money(total,g) + "\n\nSaldi:\n";
   g.members.forEach(m => {
     const v = b[m.id] || 0;
     t += "• " + m.name + ": " + (v > 0 ? "deve ricevere " + money(v,g) : v < 0 ? "deve dare " + money(-v,g) : "in pari") + "\n";

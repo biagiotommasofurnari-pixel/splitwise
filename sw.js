@@ -1,7 +1,7 @@
 // Service worker leggero: cache dell'app shell per apertura rapida/offline.
 // I dati dei gruppi NON stanno qui: arrivano da Supabase (o dal localStorage
 // in modalità locale). Le chiamate a Supabase non vengono mai messe in cache.
-const CACHE = "conti-in-comune-v13";
+const CACHE = "gofifty-v14";
 const SHELL = ["./", "index.html", "app.js", "config.js", "manifest.webmanifest",
                "logo.svg", "push-config.js"];
 
@@ -37,14 +37,14 @@ self.addEventListener("fetch", event => {
 self.addEventListener("push", event => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch (e) {
-    data = { title: "Conti in Comune", body: event.data ? event.data.text() : "" };
+    data = { title: "GoFifty", body: event.data ? event.data.text() : "" };
   }
-  const title = data.title || "Conti in Comune";
+  const title = data.title || "GoFifty";
   event.waitUntil(self.registration.showNotification(title, {
     body: data.body || "Nuova attività in un gruppo",
     icon: "logo.svg",
     badge: "logo.svg",
-    tag: data.tag || "conti-in-comune",
+    tag: data.tag || "gofifty",
     data: { url: data.url || "./" }
   }));
 });
