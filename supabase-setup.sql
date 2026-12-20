@@ -53,6 +53,14 @@ alter table public.cic_expenses add column if not exists original_amount_cents b
 alter table public.cic_expenses add column if not exists exchange_rate numeric;
 update public.cic_expenses set original_amount_cents = amount_cents, exchange_rate = 1
  where original_amount_cents is null;
+-- Prestiti e valuta del gruppo:
+-- amount_cents/shares sono sempre nella VALUTA DEL GRUPPO (base_currency).
+-- Nei gruppi in euro coincide con l'euro, come prima. In un gruppo in
+-- dollari i saldi restano in dollari finché non si converte in euro.
+alter table public.cic_groups add column if not exists base_currency text not null default 'EUR';
+alter table public.cic_groups add column if not exists conversions jsonb not null default '[]'::jsonb;
+alter table public.cic_expenses add column if not exists kind text not null default 'expense'
+  check (kind in ('expense','loan'));
 
 create table if not exists public.cic_payments (
   id uuid primary key,
@@ -64,6 +72,8 @@ create table if not exists public.cic_payments (
   note text not null default '',
   created_at timestamptz not null default now()
 );
+
+alter table public.cic_payments add column if not exists currency text not null default 'EUR';
 
 create index if not exists cic_members_group_idx  on public.cic_members(group_id);
 create index if not exists cic_expenses_group_idx on public.cic_expenses(group_id);
@@ -99,6 +109,8 @@ as $$
   select jsonb_build_object(
     'id', g.id,
     'name', g.name,
+    'base_currency', coalesce(g.base_currency,'EUR'),
+    'conversions', coalesce(g.conversions,'[]'::jsonb),
     'invite_code', g.invite_code,
     'created_at', g.created_at,
     'members', coalesce((
@@ -110,13 +122,14 @@ as $$
                'id', e.id, 'description', e.description,
                'amount_cents', e.amount_cents, 'payer_id', e.payer_id,
                'expense_date', e.expense_date, 'split_type', e.split_type,
-               'shares', e.shares, 'receipt_path', e.receipt_path, 'currency', coalesce(e.currency,'EUR'), 'original_amount_cents', coalesce(e.original_amount_cents, e.amount_cents), 'exchange_rate', coalesce(e.exchange_rate,1), 'created_at', e.created_at)
+               'shares', e.shares, 'receipt_path', e.receipt_path, 'kind', coalesce(e.kind,'expense'), 'currency', coalesce(e.currency,'EUR'), 'original_amount_cents', coalesce(e.original_amount_cents, e.amount_cents), 'exchange_rate', coalesce(e.exchange_rate,1), 'created_at', e.created_at)
              order by e.created_at)
       from public.cic_expenses e where e.group_id = g.id), '[]'::jsonb),
     'payments', coalesce((
       select jsonb_agg(jsonb_build_object(
                'id', p.id, 'from_id', p.from_id, 'to_id', p.to_id,
                'amount_cents', p.amount_cents, 'payment_date', p.payment_date,
+               'currency', coalesce(p.currency,'EUR'),
                'note', p.note, 'created_at', p.created_at)
              order by p.created_at)
       from public.cic_payments p where p.group_id = g.id), '[]'::jsonb)
@@ -245,7 +258,7 @@ begin
     end if;
   end loop;
   insert into public.cic_expenses
-    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path, currency, original_amount_cents, exchange_rate)
+    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path, kind, currency, original_amount_cents, exchange_rate)
   values (
     (p_expense->>'id')::uuid,
     v_group_id,
@@ -256,6 +269,7 @@ begin
     coalesce(p_expense->>'split_type', 'equal'),
     coalesce(p_expense->'shares', '{}'::jsonb),
     nullif(p_expense->>'receipt_path', ''),
+    case when p_expense->>'kind' = 'loan' then 'loan' else 'expense' end,
     coalesce(nullif(p_expense->>'currency',''), 'EUR'),
     coalesce((p_expense->>'original_amount_cents')::bigint, (p_expense->>'amount_cents')::bigint),
     coalesce((p_expense->>'exchange_rate')::numeric, 1)
@@ -268,6 +282,7 @@ begin
     split_type   = excluded.split_type,
     shares       = excluded.shares,
     receipt_path = excluded.receipt_path,
+    kind = excluded.kind,
     currency = excluded.currency,
     original_amount_cents = excluded.original_amount_cents,
     exchange_rate = excluded.exchange_rate,
@@ -308,7 +323,7 @@ begin
     raise exception 'Persona non nel gruppo';
   end if;
   insert into public.cic_payments
-    (id, group_id, from_id, to_id, amount_cents, payment_date, note)
+    (id, group_id, from_id, to_id, amount_cents, payment_date, note, currency)
   values (
     (p_payment->>'id')::uuid,
     v_group_id,
@@ -316,7 +331,8 @@ begin
     (p_payment->>'to_id')::uuid,
     (p_payment->>'amount_cents')::integer,
     (p_payment->>'payment_date')::date,
-    coalesce(p_payment->>'note', '')
+    coalesce(p_payment->>'note', ''),
+    coalesce(nullif(p_payment->>'currency',''), 'EUR')
   )
   on conflict (id) do nothing;
   return public.cic_group_json(v_group_id);
@@ -334,6 +350,100 @@ begin
   if v_group_id is null then raise exception 'Codice invito non valido'; end if;
   delete from public.cic_payments
   where id = p_payment_id and group_id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+-- Valuta del gruppo: impostabile solo a gruppo vuoto (con spese si usa
+-- la conversione del saldo, così gli importi non cambiano significato).
+create or replace function public.cic_set_group_currency(p_code text, p_currency text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if coalesce(trim(p_currency),'') = '' then raise exception 'Valuta vuota'; end if;
+  if exists (select 1 from public.cic_expenses where group_id = v_group_id)
+     or exists (select 1 from public.cic_payments where group_id = v_group_id) then
+    raise exception 'Gruppo con spese: usa la conversione del saldo in euro';
+  end if;
+  update public.cic_groups set base_currency = upper(trim(p_currency)) where id = v_group_id;
+  return public.cic_group_json(v_group_id);
+end;
+$$;
+
+-- Conversione/chiusura in euro: ribasa importi, quote e rimborsi dalla
+-- valuta del gruppo all'euro con il tasso scelto, registra l'operazione
+-- in conversions e imposta il gruppo in euro. Tutto in una transazione.
+create or replace function public.cic_convert_group(p_code text, p_rate numeric, p_date date)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_group_id uuid := public.cic_group_id(p_code);
+  v_from text;
+  v_before jsonb;
+  v_after jsonb;
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if p_rate is null or p_rate <= 0 then raise exception 'Tasso non valido'; end if;
+  select coalesce(base_currency,'EUR') into v_from from public.cic_groups where id = v_group_id;
+  if v_from = 'EUR' then raise exception 'Il gruppo è già in euro'; end if;
+
+  -- Saldi prima/dopo, per lo storico della conversione.
+  with bal as (
+    select m.id,
+      coalesce((select sum(e.amount_cents) from public.cic_expenses e
+                where e.group_id = v_group_id and e.payer_id = m.id),0)
+      - coalesce((select sum((e.shares->>m.id::text)::bigint) from public.cic_expenses e
+                where e.group_id = v_group_id and e.shares ? m.id::text),0)
+      + coalesce((select sum(p.amount_cents) from public.cic_payments p
+                where p.group_id = v_group_id and p.from_id = m.id),0)
+      - coalesce((select sum(p.amount_cents) from public.cic_payments p
+                where p.group_id = v_group_id and p.to_id = m.id),0) as cents
+    from public.cic_members m where m.group_id = v_group_id)
+  select jsonb_object_agg(id::text, cents),
+         jsonb_object_agg(id::text, round(cents * p_rate))
+    into v_before, v_after from bal;
+
+  -- Spese: nuovo importo in euro, quote riscalate in proporzione
+  -- (l'ultima quota assorbe l'arrotondamento, somma sempre esatta).
+  update public.cic_expenses e set
+    shares = (
+      select coalesce(jsonb_object_agg(k,
+        case when k = (select max(k2) from jsonb_object_keys(e.shares) as k2)
+             then round(e.amount_cents * p_rate)
+                  - coalesce((select sum(round((e.shares->>k3)::numeric
+                        / nullif(e.amount_cents,0)
+                        * round(e.amount_cents * p_rate)))
+                      from jsonb_object_keys(e.shares) as k3
+                      where k3 < (select max(k4) from jsonb_object_keys(e.shares) as k4)),0)
+             else round((e.shares->>k)::numeric / nullif(e.amount_cents,0)
+                        * round(e.amount_cents * p_rate)) end), '{}'::jsonb)
+      from jsonb_object_keys(e.shares) as k),
+    exchange_rate = case when coalesce(e.currency, v_from) = v_from then p_rate else e.exchange_rate end,
+    amount_cents = round(e.amount_cents * p_rate),
+    updated_at = now()
+  where e.group_id = v_group_id;
+
+  update public.cic_payments
+     set amount_cents = round(amount_cents * p_rate), currency = 'EUR'
+   where group_id = v_group_id;
+
+  update public.cic_groups set
+    base_currency = 'EUR',
+    conversions = coalesce(conversions,'[]'::jsonb) || jsonb_build_array(jsonb_build_object(
+      'date', coalesce(p_date, current_date), 'fromCurrency', v_from,
+      'toCurrency', 'EUR', 'rate', p_rate,
+      'balancesBefore', coalesce(v_before,'{}'::jsonb),
+      'balancesAfter', coalesce(v_after,'{}'::jsonb)))
+  where id = v_group_id;
+
   return public.cic_group_json(v_group_id);
 end;
 $$;
@@ -396,3 +506,5 @@ grant execute on function public.cic_upsert_expense(text, jsonb)  to anon, authe
 grant execute on function public.cic_delete_expense(text, uuid)   to anon, authenticated;
 grant execute on function public.cic_add_payment(text, jsonb)     to anon, authenticated;
 grant execute on function public.cic_delete_payment(text, uuid)   to anon, authenticated;
+grant execute on function public.cic_set_group_currency(text, text) to anon, authenticated;
+grant execute on function public.cic_convert_group(text, numeric, date) to anon, authenticated;

@@ -187,7 +187,20 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 ## Valute estere e scontrini in altre lingue
 
 - In ogni spesa puoi scegliere la valuta (EUR predefinita, più USD, GBP, CHF, JPY e le principali). L'app propone il tasso in euro alla data della spesa da fonti gratuite senza chiave (BCE via Frankfurter; per valute fuori dal paniere BCE, currency-api). Il tasso è sempre modificabile a mano: utile per usare il cambio applicato dalla carta. Se sei offline o il tasso non è disponibile, inseriscilo tu.
-- Saldi, divisioni e rimborsi restano sempre in euro. Nell'elenco e nello storico vedi importo originale, tasso e controvalore in euro.
+- In un gruppo in euro, saldi, divisioni e rimborsi restano in euro. Nell'elenco e nello storico vedi importo originale, tasso e controvalore. Per tenere invece tutto in valuta straniera vedi "Conti in valuta straniera" qui sotto.
 - Lo scontrino può essere in inglese, tedesco, francese, spagnolo o portoghese: scegli la lingua nel modulo (predefinito italiano+inglese) e l'app prova a riconoscere totale, valuta e data, anche con formati come 1,234.56 o 1.234,56. Controlla sempre i valori proposti prima di salvare.
 - **Aggiornamento database**: per salvare spese in valuta estera nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (aggiunge le colonne valuta senza perdere dati). Finché non lo fai, le spese in euro continuano a salvarsi e quelle in valuta estera danno un avviso chiaro senza essere salvate.
 - Limiti: i tassi gratuiti sono indicativi (BCE, giorni lavorativi; nei weekend/festivi vale l'ultimo disponibile) e possono differire dal cambio di carta/banca. L'OCR su scontrini sbiaditi o foto mosse può sbagliare importo o valuta.
+
+## Prestiti
+
+- Nel modulo spesa scegli Tipo → **Prestito a una o più persone**: indichi chi presta e a chi presta. L'importo viene ripartito in parti uguali tra chi riceve; chi presta non partecipa alla divisione, salvo selezionarlo esplicitamente tra i riceventi.
+- Funziona anche per il prestito a una sola persona. Nello storico leggi "Prestito di X a Y/Z" e i saldi si aggiornano di conseguenza: chi ha prestato deve ricevere, chi ha ricevuto deve dare.
+
+## Conti in valuta straniera (es. vacanza in dollari)
+
+- Alla creazione del gruppo, o dalla scheda **Gruppo** prima di inserire spese, imposta la **Valuta dei conti** (es. USD). Da quel momento spese, saldi e rimborsi restano in quella valuta, senza conversione continua in euro.
+- Una spesa in valuta diversa dai conti (es. euro in un gruppo in dollari) viene convertita nei conti con il tasso proposto e modificabile, come già avveniva al contrario nei gruppi in euro.
+- Quando decidete di chiudere, nella scheda **Saldi** tocca **Converti saldo in euro / Chiudi in euro**: scegli data e tasso (proposto da BCE/currency-api, modificabile), vedi l'anteprima dei rimborsi in euro e confermi. Saldi, spese e rimborsi vengono ribasati in euro, il gruppo passa in euro e la conversione resta registrata nello storico con data e tasso. Gli importi originali delle spese non si perdono. Possibili differenze di 1 centesimo per arrotondamento.
+- Con spese già inserite la valuta del gruppo non si cambia dall'impostazione: si usa la conversione del saldo, oppure si crea un nuovo gruppo nella valuta voluta.
+- **Aggiornamento database**: per prestiti riconosciuti su tutti i telefoni, valuta del gruppo e conversione nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (rieseguibile, senza perdere dati). Finché non lo fai: le spese in euro continuano a salvarsi, un prestito si salva con i saldi corretti ma potrebbe apparire come spesa divisa sugli altri telefoni, e valuta del gruppo/conversione danno un avviso chiaro senza modificare nulla.

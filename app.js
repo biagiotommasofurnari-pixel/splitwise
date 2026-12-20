@@ -46,22 +46,25 @@ function fmtMoney(cents, code) {
   catch(e){ return (cents/100).toFixed(2).replace(".",",")+" "+(code||"EUR"); }
 }
 function convertToEurCents(originalCents, rate){ return Math.round(originalCents * rate); }
-async function fetchRate(code, date) {
-  if (code==="EUR") return {rate:1, date, source:"euro"};
+async function fetchRate(code, date, target) {
+  target = target || "EUR";
+  if (code===target) return {rate:1, date, source:"stessa valuta"};
   const d = date || today();
   try { // Frankfurter / BCE, gratuito senza chiave
-    const r = await fetch("https://api.frankfurter.dev/v1/"+d+"?base="+code+"&symbols=EUR");
-    if (r.ok) { const j=await r.json(); if (j.rates && j.rates.EUR) return {rate:j.rates.EUR, date:j.date, source:"BCE (Frankfurter)"}; }
+    const r = await fetch("https://api.frankfurter.dev/v1/"+d+"?base="+code+"&symbols="+target);
+    if (r.ok) { const j=await r.json(); if (j.rates && j.rates[target]) return {rate:j.rates[target], date:j.date, source:"BCE (Frankfurter)"}; }
   } catch(e){}
   // Valute fuori dal paniere BCE (AED, MXN, BGN...): currency-api gratuita
-  const base=code.toLowerCase();
+  const base=code.toLowerCase(), tgt=target.toLowerCase();
   for (const host of ["https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@"+d+"/v1/currencies/"+base+".json",
                       "https://latest.currency-api.pages.dev/v1/currencies/"+base+".json"]) {
     try { const r=await fetch(host); if(!r.ok) continue; const j=await r.json();
-      const rate=j[base] && j[base].eur; if(rate) return {rate, date:j.date||d, source:"currency-api"}; } catch(e){}
+      const rate=j[base] && j[base][tgt]; if(rate) return {rate, date:j.date||d, source:"currency-api"}; } catch(e){}
   }
   throw new Error("tasso non disponibile");
 }
+function baseCurrency(g){ return (g && g.baseCurrency) || "EUR"; }
+function money(cents,g){ return fmtMoney(cents, baseCurrency(g)); }
 function parseMoney(v) {
   if (typeof v === "number") return Math.round(v * 100);
   v = String(v || "").trim().replace(/\s/g, "").replace("€", "");
@@ -102,14 +105,15 @@ async function rpc(fn, args) {
 function cloudGroupFromServer(g) {
   return {
     id: g.id, name: g.name, inviteCode: g.invite_code, cloud: true,
+    baseCurrency: g.base_currency || "EUR", conversions: g.conversions || [],
     members: (g.members || []).map(m => ({ id: m.id, name: m.name })),
     expenses: (g.expenses || []).map(e => ({
       id: e.id, desc: e.description, amountCents: e.amount_cents, payerId: e.payer_id,
       date: String(e.expense_date).slice(0, 10), splitType: e.split_type,
-      shares: e.shares || {}, receiptPath: e.receipt_path || null, currency: e.currency || "EUR", originalAmountCents: e.original_amount_cents ?? e.amount_cents, exchangeRate: e.exchange_rate != null ? Number(e.exchange_rate) : 1, createdAt: Date.parse(e.created_at) || 0
+      shares: e.shares || {}, receiptPath: e.receipt_path || null, kind: e.kind || "expense", currency: e.currency || "EUR", originalAmountCents: e.original_amount_cents ?? e.amount_cents, exchangeRate: e.exchange_rate != null ? Number(e.exchange_rate) : 1, createdAt: Date.parse(e.created_at) || 0
     })),
     payments: (g.payments || []).map(p => ({
-      id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents,
+      id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents, currency: p.currency || g.base_currency || "EUR",
       date: String(p.payment_date).slice(0, 10), note: p.note || "",
       createdAt: Date.parse(p.created_at) || 0
     })),
@@ -532,7 +536,7 @@ async function readReceiptOcr(file, token) {
   }
 }
 if (typeof module !== "undefined" && module.exports)
-  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult, convertToEurCents, CURRENCIES };
+  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult, convertToEurCents, CURRENCIES, balances, settlements, equalShares, loanShares, scaleShares, rebaseGroupToEur, baseCurrency };
 async function onReceiptFile(input) {
   const file = input.files && input.files[0];
   input.value = "";
@@ -624,6 +628,40 @@ function equalShares(amount, ids) {
   ids.forEach(id => { s[id] = base + (rest > 0 ? 1 : 0); if (rest > 0) rest--; });
   return s;
 }
+// Prestito: chi presta anticipa tutto, la divisione è tra chi riceve
+// (chi presta è fuori, salvo che venga selezionato esplicitamente).
+function loanShares(amount, recipientIds){ return equalShares(amount, recipientIds); }
+function scaleShares(shares, newTotal){
+  const ids=Object.keys(shares||{}); if(!ids.length) return {};
+  const oldTotal=ids.reduce((a,id)=>a+(shares[id]||0),0);
+  if(!oldTotal) return equalShares(newTotal, ids);
+  const out={}; let assigned=0;
+  ids.forEach((id,i)=>{
+    if(i===ids.length-1) out[id]=newTotal-assigned;
+    else { out[id]=Math.round(shares[id]/oldTotal*newTotal); assigned+=out[id]; }
+  });
+  return out;
+}
+// Conversione/chiusura in euro: ribasa importi, quote e rimborsi del
+// gruppo dalla valuta del gruppo all'euro con il tasso scelto, e registra
+// l'operazione. Gli importi originali delle spese restano nello storico.
+function rebaseGroupToEur(g, rate, date){
+  const from=baseCurrency(g);
+  const before=balances(g);
+  const conv={date:date||today(), fromCurrency:from, toCurrency:"EUR", rate,
+    balancesBefore:{...before},
+    balancesAfter:Object.fromEntries(Object.entries(before).map(([id,v])=>[id,Math.round(v*rate)]))};
+  g.expenses.forEach(e=>{
+    const eurCents=Math.round(e.amountCents*rate);
+    e.shares=scaleShares(e.shares, eurCents);
+    if((e.currency||from)===from) e.exchangeRate=rate;
+    e.amountCents=eurCents;
+  });
+  g.payments.forEach(p=>{ p.amountCents=Math.round(p.amountCents*rate); p.currency="EUR"; });
+  g.baseCurrency="EUR";
+  g.conversions=[...(g.conversions||[]), conv];
+  return conv;
+}
 
 /* ---------- Viste ---------- */
 function statusBanner() {
@@ -656,7 +694,7 @@ function render() {
       return `<div class="card group" onclick="openGroup('${g.id}')">
         <div class="row"><div class="avatar">${esc(g.name.trim().charAt(0).toUpperCase() || "G")}</div>
         <div class="grow"><h2>${esc(g.name)} <span class="badge ${g.cloud ? "cloud" : "local"}">${g.cloud ? "CONDIVISO" : "SOLO QUI"}</span></h2>
-        <div class="muted">${g.members.length} persone · ${g.expenses.length} spese · totale ${eur(total)}</div>
+        <div class="muted">${g.members.length} persone · ${g.expenses.length} spese · totale ${money(total,g)}${baseCurrency(g)!=="EUR"?" · conti in "+baseCurrency(g):""}</div>
         <div class="small ${pend ? "neg" : "pos"}">${pend ? pend + " rimborsi da fare" : "Tutti in pari"}</div></div><div>›</div></div></div>`;
     }).join("");
     app.innerHTML = html;
@@ -686,16 +724,17 @@ function setTab(t) { view.tab = t; render(); }
 
 function expensesHtml(g) {
   const total = g.expenses.reduce((s, e) => s + e.amountCents, 0);
-  let h = `<div class="card"><div class="row"><div class="grow"><div class="muted">Totale spese</div><h2>${eur(total)}</h2></div>
+  let h = `<div class="card"><div class="row"><div class="grow"><div class="muted">Totale spese</div><h2>${money(total,g)}</h2></div>
   <button onclick="shareSummary()">Condividi riepilogo</button></div></div>`;
   if (!g.expenses.length) return h + `<div class="card empty">Nessuna spesa. Tocca “+ Spesa” per aggiungerne una.</div>`;
   const list = [...g.expenses].sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   return h + `<div class="card">` + list.map(e => {
     const parts = Object.keys(e.shares || {}).map(id => memberName(g, id)).join(", ");
-    return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${esc(e.desc)}</b>
-    <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
-    <div class="small">Divisa tra: ${esc(parts)}</div></div>
-    <div class="money">${eur(e.amountCents)}${e.currency && e.currency!=="EUR" ? `<div class="muted">${fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)} · tasso ${Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})}</div>` : ""}</div></div>
+    const loan=e.kind==="loan";
+    return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${loan?"🤝 Prestito: ":""}${esc(e.desc)}</b>
+    <div class="muted">${fmtDate(e.date)} · ${loan?"prestato da":"pagato da"} ${esc(memberName(g, e.payerId))}</div>
+    <div class="small">${loan?"Prestito di "+esc(memberName(g,e.payerId))+" a ":"Divisa tra: "}${esc(parts)}</div></div>
+    <div class="money">${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? `<div class="muted">${fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)} · tasso ${Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})}</div>` : ""}</div></div>
     <div class="actions"><button onclick="expenseForm('${e.id}')">Modifica</button>
     <button class="warn" onclick="deleteExpense('${e.id}')">Elimina</button></div></div>`;
   }).join("") + `</div>`;
@@ -704,24 +743,36 @@ function balancesHtml(g) {
   const b = balances(g), s = settlements(g);
   let h = `<div class="card"><h2>Saldi</h2>` + g.members.map(m => {
     const v = b[m.id] || 0;
-    const txt = v > 0 ? "deve ricevere " + eur(v) : v < 0 ? "deve dare " + eur(-v) : "in pari";
+    const txt = v > 0 ? "deve ricevere " + money(v,g) : v < 0 ? "deve dare " + money(-v,g) : "in pari";
     return `<div class="item row"><div class="avatar">${esc(m.name.charAt(0).toUpperCase())}</div>
     <div class="grow"><b>${esc(m.name)}</b><div class="muted">${txt}</div></div>
-    <div class="money ${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${eur(v)}</div></div>`;
+    <div class="money ${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${money(v,g)}</div></div>`;
   }).join("") + `</div>`;
   h += `<div class="card"><h2>Rimborsi per pareggiare</h2>`;
   if (!s.length) h += `<p class="pos"><b>Tutti in pari.</b></p>`;
   else h += s.map((x, i) => `<div class="item"><div class="row"><div class="grow"><b>${esc(memberName(g, x.fromId))}</b> → <b>${esc(memberName(g, x.toId))}</b></div>
-    <div class="money">${eur(x.amountCents)}</div></div>
+    <div class="money">${money(x.amountCents,g)}</div></div>
     <div class="actions"><button class="primary" onclick="markPaid(${i})">Segna come pagato</button></div></div>`).join("");
   h += `<div class="actions"><button onclick="paymentForm()">Registra un pagamento</button>
   <button onclick="shareSummary()">Condividi riepilogo</button></div></div>`;
+  if (baseCurrency(g)!=="EUR") h += `<div class="card"><h2>Conti in ${baseCurrency(g)}</h2>
+    <p class="small">Saldi e rimborsi restano in ${baseCurrency(g)}, senza conversione continua. Quando decidete di chiudere, convertite il saldo in euro con il tasso di quel giorno.</p>
+    <div class="actions"><button class="primary" onclick="convertForm()">Converti saldo in euro / Chiudi in euro</button></div></div>`;
+  (g.conversions||[]).slice().reverse().forEach(c=>{
+    h += `<div class="card"><h3>Conversione in euro del ${fmtDate(c.date)}</h3>
+    <p class="small">Saldo convertito da ${esc(c.fromCurrency)} a EUR con tasso 1 ${esc(c.fromCurrency)} = ${Number(c.rate).toLocaleString("it-IT",{maximumFractionDigits:6})} €.</p></div>`;
+  });
   return h;
 }
 function historyHtml(g) {
   const ev = [];
-  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)}${e.currency && e.currency!=="EUR" ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }));
-  g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${eur(p.amountCents)}${p.note ? " · " + esc(p.note) : ""}` }));
+  g.expenses.forEach(e => { const loan=e.kind==="loan";
+    const parts=Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ");
+    ev.push({ date: e.date, createdAt: e.createdAt, html: loan
+      ? `<b>Prestito:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+")" : ""}. Prestito di ${esc(memberName(g,e.payerId))} a ${esc(parts)}`
+      : `<b>Spesa:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }); });
+  g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${fmtMoney(p.amountCents, p.currency||baseCurrency(g))}${p.note ? " · " + esc(p.note) : ""}` }));
+  (g.conversions||[]).forEach(c => ev.push({ date: c.date, createdAt: 0, html: `<b>Conversione in euro:</b> saldo convertito da ${esc(c.fromCurrency)} a EUR, tasso 1 ${esc(c.fromCurrency)} = ${Number(c.rate).toLocaleString("it-IT",{maximumFractionDigits:6})} €. Da qui i conti sono in euro.` }));
   ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   if (!ev.length) return `<div class="card empty">Nessuna attività.</div>`;
   return `<div class="card"><h2>Storico</h2>` + ev.map(x => `<div class="item"><div class="muted">${fmtDate(x.date)}</div><div>${x.html}</div>
@@ -739,7 +790,14 @@ function groupHtml(g) {
   } else if (CLOUD) {
     invite = `<div class="card"><h2>Gruppo locale</h2><p class="small">Questo gruppo esiste solo su questo telefono. I gruppi nuovi creati ora nascono già condivisi con codice invito.</p></div>`;
   }
-  return invite + `<div class="card"><h2>Persone</h2><div class="chips">${g.members.map(m => `<span class="chip">${esc(m.name)}</span>`).join("")}</div>
+  const curCard = `<div class="card"><h2>Valuta del gruppo</h2>
+  <p class="small">I conti di questo gruppo sono in <b>${baseCurrency(g)}</b>${baseCurrency(g)!=="EUR" ? ": saldi e rimborsi restano in questa valuta finché non convertite il saldo in euro dalla scheda Saldi." : "."}
+  ${g.expenses.length||g.payments.length ? " Con spese già inserite la valuta si cambia solo con la conversione del saldo." : " Puoi cambiarla ora, prima di inserire spese: utile in vacanza, es. conti in dollari."}</p>
+  <label>Valuta dei conti</label><select id="groupCurrency">
+  ${CURRENCIES.map(c=>`<option value="${c[0]}" ${baseCurrency(g)===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
+  <div class="actions"><button onclick="setGroupCurrency()">Salva valuta del gruppo</button>
+  ${baseCurrency(g)!=="EUR" ? `<button class="primary" onclick="convertForm()">Converti saldo in euro</button>` : ""}</div></div>`;
+  return invite + curCard + `<div class="card"><h2>Persone</h2><div class="chips">${g.members.map(m => `<span class="chip">${esc(m.name)}</span>`).join("")}</div>
   <label>Aggiungi persona</label><input id="newMember" placeholder="Nome">
   <div class="actions"><button class="primary" onclick="addMember()">Aggiungi</button></div>
   <p class="muted">Le persone con spese o rimborsi non vengono rimosse, per non perdere lo storico.</p></div>
@@ -759,6 +817,9 @@ function groupForm() {
   <label>Nome</label><input id="gfName" placeholder="Es. Viaggio Sicilia">
   <label>Persone, una per riga o separate da virgola</label>
   <textarea id="gfMembers" placeholder="Tommaso&#10;Maria&#10;Luca"></textarea>
+  <label>Valuta dei conti</label><select id="gfCurrency">
+  ${CURRENCIES.map(c=>`<option value="${c[0]}">${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
+  <p class="muted">Euro per i conti normali. In vacanza puoi tenere tutto in dollari (o altra valuta) e convertire il saldo in euro solo alla fine.</p>
   ${CLOUD ? `<p class="muted">Il gruppo nascerà condiviso: riceverai un codice invito da dare agli altri telefoni.</p>` : `<p class="muted">Modalità locale: il gruppo resterà solo su questo telefono.</p>`}
   <div class="actions"><button onclick="closeModal()">Annulla</button>
   <button class="primary" id="gfCreate" onclick="createGroup()">Crea gruppo</button></div>`);
@@ -767,6 +828,7 @@ function groupForm() {
 async function createGroup() {
   const name = document.getElementById("gfName").value.trim();
   const names = document.getElementById("gfMembers").value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+  const gfCur = (document.getElementById("gfCurrency")||{}).value || "EUR";
   if (!name) return toast("Scrivi il nome del gruppo");
   if (names.length < 2) return toast("Servono almeno 2 persone");
   if (CLOUD) {
@@ -774,12 +836,18 @@ async function createGroup() {
     const data = await cloudOp("cic_create_group", { p_name: name, p_members: names });
     if (data === undefined) { btn.disabled = false; btn.textContent = "Crea gruppo"; return; }
     const g = cloudGroupFromServer(data);
-    db.groups.push(g); save(); closeModal(); openGroup(g.id);
+    db.groups.push(g); save();
+    if (gfCur!=="EUR") {
+      const ok = await cloudOp("cic_set_group_currency", { p_code: g.inviteCode, p_currency: gfCur });
+      if (ok===undefined) toast("Gruppo creato in euro: per la valuta "+gfCur+" riesegui supabase-setup.sql aggiornato, poi impostala dalla scheda Gruppo.");
+      else { g.baseCurrency=gfCur; save(); }
+    }
+    closeModal(); openGroup(g.id);
     toast("Gruppo creato. Codice invito: " + g.inviteCode);
     view.tab = "gruppo"; render();
     return;
   }
-  const g = { id: uid(), name, cloud: false, members: names.map(n => ({ id: uid(), name: n })), expenses: [], payments: [], createdAt: Date.now() };
+  const g = { id: uid(), name, cloud: false, baseCurrency: gfCur, conversions: [], members: names.map(n => ({ id: uid(), name: n })), expenses: [], payments: [], createdAt: Date.now() };
   db.groups.push(g); save(); closeModal(); openGroup(g.id); toast("Gruppo creato");
 }
 function joinForm(prefill) {
@@ -863,29 +931,36 @@ function expenseForm(id) {
   const e = id ? g.expenses.find(x => x.id === id) : null;
   const participants = e ? Object.keys(e.shares || {}) : g.members.map(m => m.id);
   const custom = e && e.splitType === "custom";
-  openModal(`<h2>${e ? "Modifica spesa" : "Nuova spesa"}</h2>
+  const kind = e && e.kind === "loan" ? "loan" : "expense";
+  const base = baseCurrency(g);
+  openModal(`<h2>${e ? "Modifica" : "Nuova"} ${kind==="loan"?"prestito":"spesa"}</h2>
+  <label>Tipo</label><select id="efKind" onchange="onKindChange()">
+    <option value="expense" ${kind==="expense"?"selected":""}>Spesa condivisa</option>
+    <option value="loan" ${kind==="loan"?"selected":""}>Prestito a una o più persone</option></select>
+  <p class="muted" id="efKindInfo">${kind==="loan"?"Chi presta anticipa tutto: l'importo viene ripartito tra chi riceve, chi presta non partecipa alla divisione (salvo selezionarlo).":""}</p>
   <label>Descrizione</label><input id="efDesc" placeholder="Es. Cena, benzina, hotel" value="${e ? esc(e.desc) : ""}">
   <label>Importo</label><input id="efAmount" inputmode="decimal" placeholder="Es. 42,50" oninput="updateConversion()" value="${e ? ((e.originalAmountCents ?? e.amountCents) / 100).toFixed(2).replace(".", ",") : ""}">
   <label>Valuta</label><select id="efCurrency" onchange="onCurrencyChange()">
-    ${CURRENCIES.map(c=>`<option value="${c[0]}" ${((e&&e.currency)||"EUR")===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
-  <div id="efRateBox" style="display:${e&&e.currency&&e.currency!=="EUR"?"block":"none"}">
-    <label>Tasso: 1 unità = … euro (modificabile)</label>
+    ${CURRENCIES.map(c=>`<option value="${c[0]}" ${((e&&e.currency)||base)===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
+  <div id="efRateBox" style="display:${e&&e.currency&&e.currency!==base?"block":"none"}">
+    <label id="efRateLabel">Tasso di conversione nei conti in ${base} (modificabile)</label>
     <input id="efRate" inputmode="decimal" placeholder="Es. 0,92" oninput="updateConversion()" value="${e&&e.exchangeRate?String(e.exchangeRate).replace(".",","):""}">
     <p class="muted" id="efRateInfo"></p>
     <div class="actions"><button type="button" onclick="refreshRate()">Aggiorna tasso alla data della spesa</button></div>
   </div>
   <p class="muted" id="efConverted"></p>
-  <label>Chi ha pagato</label><select id="efPayer">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+  <label id="efPayerLabel">${kind==="loan"?"Chi presta":"Chi ha pagato"}</label><select id="efPayer" onchange="onPayerChange()">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
   <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}" onchange="onCurrencyChange()">
+  <div id="efSplitBox" style="display:${kind==="loan"?"none":"block"}">
   <label>Divisione</label><select id="efSplit" onchange="toggleCustom()">
     <option value="equal" ${!custom ? "selected" : ""}>In parti uguali</option>
-    <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select>
-  <label>Partecipanti</label>
+    <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select></div>
+  <label id="efPartLabel">${kind==="loan"?"A chi presta (chi riceve)":"Partecipanti"}</label>
   ${g.members.map(m => `<div class="check"><input type="checkbox" class="efPart" value="${m.id}" ${participants.includes(m.id) ? "checked" : ""}>
     <span class="grow">${esc(m.name)}</span>
-    <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="€ quota" style="display:${custom ? "block" : "none"}"
+    <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="${(CUR[base]||{}).sym||base} quota" style="display:${custom ? "block" : "none"}"
       value="${custom && e.shares[m.id] !== undefined ? (e.shares[m.id] / 100).toFixed(2).replace(".", ",") : ""}"></div>`).join("")}
-  <p class="muted">Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.</p>
+  <p class="muted" id="efSplitInfo">${kind==="loan"?"Il prestito viene ripartito in parti uguali tra le persone selezionate.":"Con le quote personalizzate, la somma delle quote deve essere uguale all'importo."}</p>
   <label>Scontrino (facoltativo)</label>
   <div id="efReceiptBox"></div>
   <input type="file" id="efReceiptCamera" accept="image/*" capture="environment" style="display:none" onchange="onReceiptFile(this)">
@@ -902,8 +977,27 @@ function expenseForm(id) {
   <p class="muted" id="efOcrStatus" role="status" aria-live="polite"></p>
   <p class="muted">La foto viene ridimensionata prima del salvataggio. L'app prova a leggere importo e data sul telefono: controllali sempre prima di salvare.${g.cloud ? " Nei gruppi condivisi lo scontrino è visibile a chi ha il codice invito." : " Resta solo su questo telefono."}</p>
   <div class="actions"><button onclick="closeModal()">Annulla</button>
-  <button class="primary" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi spesa"}</button></div>`);
+  <button class="primary" id="efSave" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi"}</button></div>`);
   updateReceiptPreview(); updateConversion();
+}
+function efKind(){ const el=document.getElementById("efKind"); return el?el.value:"expense"; }
+function onKindChange(){
+  const loan=efKind()==="loan", g=group();
+  document.getElementById("efKindInfo").textContent = loan
+    ? "Chi presta anticipa tutto: l'importo viene ripartito tra chi riceve, chi presta non partecipa alla divisione (salvo selezionarlo)." : "";
+  document.getElementById("efPayerLabel").textContent = loan ? "Chi presta" : "Chi ha pagato";
+  document.getElementById("efPartLabel").textContent = loan ? "A chi presta (chi riceve)" : "Partecipanti";
+  document.getElementById("efSplitBox").style.display = loan ? "none" : "block";
+  document.getElementById("efSplitInfo").textContent = loan
+    ? "Il prestito viene ripartito in parti uguali tra le persone selezionate."
+    : "Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.";
+  if (loan && !editingExpense) onPayerChange(true);
+  if (!loan && !editingExpense) document.querySelectorAll(".efPart").forEach(x=>x.checked=true);
+}
+function onPayerChange(force){
+  if (efKind()!=="loan" || (editingExpense && !force)) return;
+  const payer=document.getElementById("efPayer").value;
+  document.querySelectorAll(".efPart").forEach(x=>x.checked = x.value!==payer);
 }
 function toggleCustom() {
   const custom = document.getElementById("efSplit").value === "custom";
@@ -913,48 +1007,56 @@ function efCurrency(){ const el=document.getElementById("efCurrency"); return el
 function efRate(){ const el=document.getElementById("efRate"); const v=el?parseFloat(String(el.value).replace(",",".")):NaN; return isFinite(v)&&v>0?v:NaN; }
 function updateConversion(){
   const box=document.getElementById("efConverted"); if(!box) return;
+  const g=group(), base=baseCurrency(g);
   const code=efCurrency(), orig=parseMoney(document.getElementById("efAmount").value);
-  if(code==="EUR"){ box.textContent=""; return; }
+  const lbl=document.getElementById("efRateLabel");
+  if(lbl) lbl.textContent="Tasso: 1 "+code+" = … "+base+" (modificabile)";
+  if(code===base){ box.textContent = base!=="EUR" ? "Conti in "+base+": nessuna conversione, il saldo resta in "+base+"." : ""; return; }
   const rate=efRate();
   box.textContent = isFinite(orig)&&orig>0&&isFinite(rate)
-    ? fmtMoney(orig,code)+" = "+eur(convertToEurCents(orig,rate))+" (saldi e divisioni in euro)"
-    : "Inserisci importo e tasso per vedere la conversione in euro.";
+    ? fmtMoney(orig,code)+" = "+fmtMoney(convertToEurCents(orig,rate),base)+" (saldi e divisioni in "+base+")"
+    : "Inserisci importo e tasso per vedere la conversione in "+base+".";
 }
 async function refreshRate(){
-  const code=efCurrency(); if(code==="EUR") return;
+  const g=group(), base=baseCurrency(g);
+  const code=efCurrency(); if(code===base) return;
   const info=document.getElementById("efRateInfo");
   const date=(document.getElementById("efDate")||{}).value||today();
   if(info) info.textContent="Cerco il tasso…";
-  try{ const r=await fetchRate(code,date);
+  try{ const r=await fetchRate(code,date,base);
     document.getElementById("efRate").value=String(r.rate).replace(".",",");
     if(info) info.textContent="Tasso "+r.source+" del "+fmtDate(r.date)+". Puoi correggerlo a mano.";
   }catch(e){ if(info) info.textContent="Tasso non disponibile (offline?): inseriscilo a mano, es. dal cambio applicato dalla carta."; }
   updateConversion();
 }
 function onCurrencyChange(){
+  const base=baseCurrency(group());
   const code=efCurrency(), box=document.getElementById("efRateBox");
-  if(box) box.style.display = code==="EUR" ? "none" : "block";
-  if(code!=="EUR" && !isFinite(efRate())) refreshRate(); else updateConversion();
+  if(box) box.style.display = code===base ? "none" : "block";
+  if(code!==base && !isFinite(efRate())) refreshRate(); else updateConversion();
 }
 async function saveExpense() {
   const g = group();
   const desc = document.getElementById("efDesc").value.trim();
+  const kind = efKind();
+  const base = baseCurrency(g);
   const originalAmount = parseMoney(document.getElementById("efAmount").value);
   const currency = efCurrency();
-  const exchangeRate = currency==="EUR" ? 1 : efRate();
+  const exchangeRate = currency===base ? 1 : efRate();
   const amount = isFinite(originalAmount) && isFinite(exchangeRate)
     ? convertToEurCents(originalAmount, exchangeRate) : NaN;
   const payerId = document.getElementById("efPayer").value;
   const date = document.getElementById("efDate").value || today();
-  const splitType = document.getElementById("efSplit").value;
+  const splitType = kind==="loan" ? "equal" : document.getElementById("efSplit").value;
   const ids = [...document.querySelectorAll(".efPart:checked")].map(x => x.value);
   if (!desc) return toast("Scrivi la descrizione");
   if (!isFinite(originalAmount) || originalAmount <= 0) return toast("Importo non valido");
-  if (currency!=="EUR" && !isFinite(exchangeRate)) return toast("Inserisci il tasso di cambio in euro (o tocca Aggiorna tasso)");
+  if (currency!==base && !isFinite(exchangeRate)) return toast("Inserisci il tasso di cambio in "+base+" (o tocca Aggiorna tasso)");
   if (!isFinite(amount) || amount <= 0) return toast("Importo convertito non valido");
-  if (!ids.length) return toast("Scegli almeno un partecipante");
+  if (!ids.length) return toast(kind==="loan" ? "Scegli almeno una persona a cui prestare" : "Scegli almeno un partecipante");
   let shares;
-  if (splitType === "equal") shares = equalShares(amount, ids);
+  if (kind === "loan") shares = loanShares(amount, ids);
+  else if (splitType === "equal") shares = equalShares(amount, ids);
   else {
     shares = {}; let sum = 0;
     for (const id of ids) {
@@ -962,7 +1064,7 @@ async function saveExpense() {
       if (!isFinite(q) || q < 0) return toast("Quota non valida per " + memberName(g, id));
       shares[id] = q; sum += q;
     }
-    if (sum !== amount) return toast("Le quote sommano " + eur(sum) + ", devono fare " + eur(amount));
+    if (sum !== amount) return toast("Le quote sommano " + money(sum,g) + ", devono fare " + money(amount,g));
   }
   const expenseId = editingExpense || uid();
   const existing = editingExpense ? g.expenses.find(x => x.id === editingExpense) : null;
@@ -976,31 +1078,31 @@ async function saveExpense() {
       if (receiptPath) deleteReceiptFile(receiptPath);
       receiptPath = null;
     }
-    const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
+    const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, kind, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
     let data;
     try { data = await rpc("cic_upsert_expense", { p_code: g.inviteCode, p_expense: payload }); }
     catch (err) {
-      // Database non ancora aggiornato con le colonne valuta:
-      if (/currency|original_amount|exchange_rate|column|schema cache/i.test(err.message) && currency==="EUR") {
-        const { currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
+      // Database non ancora aggiornato (colonne valuta/prestito):
+      if (/kind|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message) && currency===base) {
+        const { kind:_k, currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
         data = await cloudOp("cic_upsert_expense", { p_code: g.inviteCode, p_expense: legacy },
-          (editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
-      } else if (/currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
-        return toast("Per salvare spese in valuta estera devi prima rieseguire supabase-setup.sql aggiornato su Supabase. La spesa NON è stata salvata.");
+          (kind==="loan" ? "Prestito salvato (saldi corretti; riesegui supabase-setup.sql per vederlo come prestito su tutti i telefoni)" : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
+      } else if (/kind|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
+        return toast("Per salvare spese in valuta diversa dai conti devi prima rieseguire supabase-setup.sql aggiornato su Supabase. La spesa NON è stata salvata.");
       } else return toast("Non salvato online: " + err.message);
       if (data === undefined) return;
       await refreshCloudGroup(g.inviteCode).catch(() => {});
       closeModal(); view.tab = "spese"; render(); return;
     }
-    toast((editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
+    toast((kind==="loan" ? (editingExpense ? "Prestito modificato" : "Prestito aggiunto") : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
     await refreshCloudGroup(g.inviteCode).catch(() => {});
   } else {
     const receipt = pendingReceipt ? pendingReceipt.dataUrl
       : (receiptRemoved ? null : (existing ? (existing.receipt || null) : null));
     if (editingExpense) {
-      Object.assign(existing, { desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt });
+      Object.assign(existing, { desc, kind, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt });
     } else {
-      g.expenses.push({ id: expenseId, desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
+      g.expenses.push({ id: expenseId, desc, kind, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
     }
     if (!save()) {
       // Memoria del telefono piena (di solito per gli scontrini): salva la spesa senza foto.
@@ -1008,13 +1110,13 @@ async function saveExpense() {
       if (saved) saved.receipt = null;
       if (save()) toast("Spesa salvata, ma scontrino NON salvato: memoria del telefono piena. Elimina qualche scontrino vecchio.");
       else toast("Salvataggio non riuscito: memoria del telefono piena.");
-    } else toast(editingExpense ? "Spesa modificata" : "Spesa aggiunta");
+    } else toast(kind==="loan" ? (editingExpense ? "Prestito modificato" : "Prestito aggiunto") : (editingExpense ? "Spesa modificata" : "Spesa aggiunta"));
   }
   closeModal(); view.tab = "spese"; render();
 }
 async function deleteExpense(id) {
   const g = group(), e = g.expenses.find(x => x.id === id);
-  if (!confirm("Eliminare la spesa “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
+  if (!confirm("Eliminare " + (e.kind==="loan"?"il prestito":"la spesa") + " “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
   if (g.cloud) {
     if (e.receiptPath) deleteReceiptFile(e.receiptPath);
     const data = await cloudOp("cic_delete_expense", { p_code: g.inviteCode, p_expense_id: id }, "Spesa eliminata");
@@ -1029,13 +1131,13 @@ async function addPaymentRecord(g, fromId, toId, amount, date, note) {
   if (g.cloud) {
     const data = await cloudOp("cic_add_payment", {
       p_code: g.inviteCode,
-      p_payment: { id: uid(), from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "" }
+      p_payment: { id: uid(), from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "", currency: baseCurrency(g) }
     }, "Rimborso registrato");
     if (data === undefined) return false;
     await refreshCloudGroup(g.inviteCode).catch(() => {});
     return true;
   }
-  g.payments.push({ id: uid(), fromId, toId, amountCents: amount, date, note: note || "", createdAt: Date.now() });
+  g.payments.push({ id: uid(), fromId, toId, amountCents: amount, currency: baseCurrency(g), date, note: note || "", createdAt: Date.now() });
   save(); toast("Rimborso registrato");
   return true;
 }
@@ -1048,7 +1150,7 @@ function paymentForm() {
   openModal(`<h2>Registra pagamento</h2>
   <label>Chi paga</label><select id="pfFrom">${g.members.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}</select>
   <label>Chi riceve</label><select id="pfTo">${g.members.map((m, i) => `<option value="${m.id}" ${i === 1 ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
-  <label>Importo in euro</label><input id="pfAmount" inputmode="decimal" placeholder="Es. 20,00">
+  <label>Importo in ${baseCurrency(g)}</label><input id="pfAmount" inputmode="decimal" placeholder="Es. 20,00">
   <label>Data</label><input id="pfDate" type="date" value="${today()}">
   <label>Nota facoltativa</label><input id="pfNote" placeholder="Es. contanti, bonifico">
   <div class="actions"><button onclick="closeModal()">Annulla</button>
@@ -1077,19 +1179,81 @@ async function deletePayment(id) {
   }
   render();
 }
+async function setGroupCurrency(){
+  const g=group(), code=document.getElementById("groupCurrency").value;
+  if (code===baseCurrency(g)) return toast("Valuta già impostata: "+code);
+  if (g.expenses.length || g.payments.length)
+    return toast("Con spese già inserite non si cambia valuta così: usa “Converti saldo in euro” nella scheda Saldi, oppure crea un nuovo gruppo in "+code+".");
+  if (g.cloud) {
+    const data=await cloudOp("cic_set_group_currency",{p_code:g.inviteCode,p_currency:code});
+    if (data===undefined) return toast("Valuta non salvata: riesegui supabase-setup.sql aggiornato su Supabase, poi riprova.");
+    await refreshCloudGroup(g.inviteCode).catch(()=>{});
+  } else { g.baseCurrency=code; save(); }
+  toast("Conti del gruppo in "+code); render();
+}
+function convertForm(){
+  const g=group(), base=baseCurrency(g), s=settlements(g);
+  openModal(`<h2>Converti saldo in euro</h2>
+  <p class="small">I conti sono in <b>${base}</b>. Convertendo, saldi, spese e rimborsi vengono ribasati in euro con il tasso scelto e da quel momento il gruppo è in euro. L'operazione resta nello storico. Gli importi originali delle spese non si perdono.</p>
+  <div class="card">${s.length ? s.map(x=>`<div class="item row"><div class="grow"><b>${esc(memberName(g,x.fromId))}</b> → <b>${esc(memberName(g,x.toId))}</b></div><div class="money">${fmtMoney(x.amountCents,base)}</div></div>`).join("") : `<p class="pos"><b>Tutti in pari in ${base}.</b></p>`}</div>
+  <label>Data conversione</label><input id="cvDate" type="date" value="${today()}" onchange="refreshConvertRate()">
+  <label>Tasso: 1 ${base} = … euro (modificabile)</label>
+  <input id="cvRate" inputmode="decimal" placeholder="Es. 0,92" oninput="updateConvertPreview()">
+  <p class="muted" id="cvRateInfo"></p>
+  <div class="actions"><button type="button" onclick="refreshConvertRate()">Aggiorna tasso</button></div>
+  <p class="muted" id="cvPreview"></p>
+  <div class="actions"><button onclick="closeModal()">Annulla</button>
+  <button class="primary" onclick="doConvert()">Converti in euro</button></div>`);
+  refreshConvertRate();
+}
+function cvRate(){ const el=document.getElementById("cvRate"); const v=el?parseFloat(String(el.value).replace(",",".")):NaN; return isFinite(v)&&v>0?v:NaN; }
+function updateConvertPreview(){
+  const g=group(), base=baseCurrency(g), rate=cvRate(), box=document.getElementById("cvPreview");
+  if(!box) return;
+  const s=settlements(g);
+  box.textContent = isFinite(rate)
+    ? (s.length ? "Dopo la conversione: "+s.map(x=>memberName(g,x.fromId)+" → "+memberName(g,x.toId)+": "+eur(Math.round(x.amountCents*rate))).join(" · ")
+                : "Saldo già in pari: il gruppo passerà in euro senza rimborsi.")
+    : "Inserisci il tasso per vedere i rimborsi in euro.";
+}
+async function refreshConvertRate(){
+  const g=group(), base=baseCurrency(g), info=document.getElementById("cvRateInfo");
+  const date=(document.getElementById("cvDate")||{}).value||today();
+  if(info) info.textContent="Cerco il tasso…";
+  try{ const r=await fetchRate(base,date,"EUR");
+    document.getElementById("cvRate").value=String(r.rate).replace(".",",");
+    if(info) info.textContent="Tasso "+r.source+" del "+fmtDate(r.date)+". Puoi correggerlo a mano.";
+  }catch(e){ if(info) info.textContent="Tasso non disponibile (offline?): inseriscilo a mano."; }
+  updateConvertPreview();
+}
+async function doConvert(){
+  const g=group(), base=baseCurrency(g), rate=cvRate();
+  const date=(document.getElementById("cvDate")||{}).value||today();
+  if(!isFinite(rate)) return toast("Inserisci il tasso di conversione in euro");
+  if(!confirm("Convertire i conti da "+base+" a euro con tasso 1 "+base+" = "+String(rate).replace(".",",")+" €? Da ora saldi e nuove spese saranno in euro.")) return;
+  if (g.cloud) {
+    const data=await cloudOp("cic_convert_group",{p_code:g.inviteCode,p_rate:rate,p_date:date});
+    if (data===undefined) return toast("Conversione NON fatta: riesegui supabase-setup.sql aggiornato su Supabase, poi riprova.");
+    await refreshCloudGroup(g.inviteCode).catch(()=>{});
+  } else { rebaseGroupToEur(g,rate,date); save(); }
+  closeModal(); view.tab="saldi"; render();
+  toast("Saldo convertito in euro. Ora i conti sono in euro.");
+}
 function summaryText(g) {
   const b = balances(g), s = settlements(g);
   const total = g.expenses.reduce((x, e) => x + e.amountCents, 0);
-  let t = "Conti in Comune — " + g.name + "\nTotale spese: " + eur(total) + "\n\nSaldi:\n";
+  let t = "Conti in Comune — " + g.name + " (conti in " + baseCurrency(g) + ")\nTotale spese: " + money(total,g) + "\n\nSaldi:\n";
   g.members.forEach(m => {
     const v = b[m.id] || 0;
-    t += "• " + m.name + ": " + (v > 0 ? "deve ricevere " + eur(v) : v < 0 ? "deve dare " + eur(-v) : "in pari") + "\n";
+    t += "• " + m.name + ": " + (v > 0 ? "deve ricevere " + money(v,g) : v < 0 ? "deve dare " + money(-v,g) : "in pari") + "\n";
   });
   t += "\nRimborsi per pareggiare:\n";
-  t += s.length ? s.map(x => "• " + memberName(g, x.fromId) + " → " + memberName(g, x.toId) + ": " + eur(x.amountCents)).join("\n") : "• Tutti in pari";
-  t += "\n\nSpese:\n";
+  t += s.length ? s.map(x => "• " + memberName(g, x.fromId) + " → " + memberName(g, x.toId) + ": " + money(x.amountCents,g)).join("\n") : "• Tutti in pari";
+  t += "\n\nSpese e prestiti:\n";
   t += g.expenses.length ? [...g.expenses].sort((a, b2) => (a.date || "").localeCompare(b2.date || ""))
-    .map(e => "• " + fmtDate(e.date) + " " + e.desc + ": " + eur(e.amountCents) + " pagati da " + memberName(g, e.payerId)).join("\n") : "• Nessuna spesa";
+    .map(e => e.kind==="loan"
+      ? "• " + fmtDate(e.date) + " Prestito " + e.desc + ": " + money(e.amountCents,g) + ", prestito di " + memberName(g, e.payerId) + " a " + Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ")
+      : "• " + fmtDate(e.date) + " " + e.desc + ": " + money(e.amountCents,g) + " pagati da " + memberName(g, e.payerId)).join("\n") : "• Nessuna spesa";
   if (g.cloud) t += "\n\nCodice invito gruppo: " + g.inviteCode;
   return t;
 }
