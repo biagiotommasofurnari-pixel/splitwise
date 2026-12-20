@@ -10,6 +10,8 @@ const CLOUD = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
 let db = load();
 let view = { name: "home", groupId: null, tab: "spese" };
 let editingExpense = null;
+let pendingReceipt = null; // {blob, dataUrl} nuova foto da salvare
+let receiptRemoved = false;
 let syncing = false;
 let lastSync = null;
 
@@ -24,7 +26,10 @@ function load() {
   try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && Array.isArray(d.groups)) return d; } catch (e) {}
   return { groups: [] };
 }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {} }
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(db)); return true; }
+  catch (e) { return false; }
+}
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function eur(cents) { return (cents / 100).toLocaleString("it-IT", { style: "currency", currency: "EUR" }); }
 function parseMoney(v) {
@@ -68,7 +73,7 @@ function cloudGroupFromServer(g) {
     expenses: (g.expenses || []).map(e => ({
       id: e.id, desc: e.description, amountCents: e.amount_cents, payerId: e.payer_id,
       date: String(e.expense_date).slice(0, 10), splitType: e.split_type,
-      shares: e.shares || {}, createdAt: Date.parse(e.created_at) || 0
+      shares: e.shares || {}, receiptPath: e.receipt_path || null, createdAt: Date.parse(e.created_at) || 0
     })),
     payments: (g.payments || []).map(p => ({
       id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents,
@@ -112,6 +117,104 @@ async function cloudOp(fn, args, successMsg) {
     toast("Non salvato online: " + e.message + ". Controlla la connessione e riprova.");
     return undefined;
   }
+}
+
+/* ---------- Scontrini ---------- */
+function receiptUrl(e) {
+  if (!e) return null;
+  if (e.receipt) return e.receipt; // dataURL, modalità locale
+  if (e.receiptPath && CFG.SUPABASE_URL)
+    return CFG.SUPABASE_URL.replace(/\/$/, "") + "/storage/v1/object/public/scontrini/" + e.receiptPath;
+  return null;
+}
+function receiptThumb(e) {
+  const url = receiptUrl(e);
+  if (!url) return "";
+  return `<img src="${esc(url)}" alt="Scontrino" loading="lazy" onclick="showReceipt('${e.id}')"
+    style="width:52px;height:52px;object-fit:cover;border-radius:10px;border:1px solid var(--line);cursor:pointer;flex:none">`;
+}
+function showReceipt(expenseId) {
+  const g = group(); if (!g) return;
+  const e = g.expenses.find(x => x.id === expenseId); const url = receiptUrl(e);
+  if (!url) return;
+  openModal(`<h2>Scontrino — ${esc(e.desc)}</h2>
+  <img src="${esc(url)}" alt="Foto dello scontrino" style="width:100%;border-radius:12px">
+  <div class="actions"><button class="primary" onclick="closeModal()">Chiudi</button></div>`);
+}
+async function compressReceipt(file) {
+  const bmp = await createImageBitmap(file).catch(() => null);
+  let img = bmp, w, h;
+  if (bmp) { w = bmp.width; h = bmp.height; }
+  else {
+    img = await new Promise((res, rej) => {
+      const i = new Image(); const u = URL.createObjectURL(file);
+      i.onload = () => { URL.revokeObjectURL(u); res(i); };
+      i.onerror = rej; i.src = u;
+    });
+    w = img.naturalWidth; h = img.naturalHeight;
+  }
+  const scale = Math.min(1, 1600 / Math.max(w, h));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(w * scale));
+  canvas.height = Math.max(1, Math.round(h * scale));
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.8));
+  if (!blob) throw new Error("compressione non riuscita");
+  return { blob, dataUrl: canvas.toDataURL("image/jpeg", 0.8) };
+}
+async function onReceiptFile(input) {
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    toast("Preparo la foto dello scontrino…");
+    pendingReceipt = await compressReceipt(file);
+    receiptRemoved = false;
+    updateReceiptPreview();
+    toast("Scontrino pronto da salvare");
+  } catch (e) { toast("Foto non leggibile: prova con un'altra immagine."); }
+}
+function removeReceipt() {
+  pendingReceipt = null; receiptRemoved = true; updateReceiptPreview();
+}
+function updateReceiptPreview() {
+  const box = document.getElementById("efReceiptBox"); if (!box) return;
+  const g = group();
+  const e = editingExpense ? g.expenses.find(x => x.id === editingExpense) : null;
+  const url = pendingReceipt ? pendingReceipt.dataUrl : (!receiptRemoved ? receiptUrl(e) : null);
+  box.innerHTML = url
+    ? `<img src="${esc(url)}" alt="Anteprima scontrino" style="max-width:100%;max-height:220px;border-radius:12px;border:1px solid var(--line)">
+       <div class="actions"><button type="button" class="warn" onclick="removeReceipt()">Rimuovi scontrino</button></div>`
+    : `<p class="muted">Nessuno scontrino allegato.</p>`;
+}
+async function uploadReceipt(g, expenseId) {
+  const path = g.inviteCode + "/" + expenseId + ".jpg";
+  const res = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/storage/v1/object/scontrini/" + path, {
+    method: "POST",
+    headers: {
+      "apikey": CFG.SUPABASE_ANON_KEY,
+      "Authorization": "Bearer " + CFG.SUPABASE_ANON_KEY,
+      "Content-Type": "image/jpeg",
+      "x-upsert": "true"
+    },
+    body: pendingReceipt.blob
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    throw new Error(res.status === 404 || /bucket/i.test(t)
+      ? "bucket «scontrini» non trovato su Supabase: riesegui supabase-setup.sql aggiornato"
+      : "caricamento scontrino fallito (" + res.status + ")");
+  }
+  return path;
+}
+async function deleteReceiptFile(path) {
+  if (!path || !CLOUD) return;
+  try {
+    await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/storage/v1/object/scontrini/" + path, {
+      method: "DELETE",
+      headers: { "apikey": CFG.SUPABASE_ANON_KEY, "Authorization": "Bearer " + CFG.SUPABASE_ANON_KEY }
+    });
+  } catch (e) {}
 }
 
 /* ---------- Calcoli ---------- */
@@ -216,7 +319,7 @@ function expensesHtml(g) {
   const list = [...g.expenses].sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   return h + `<div class="card">` + list.map(e => {
     const parts = Object.keys(e.shares || {}).map(id => memberName(g, id)).join(", ");
-    return `<div class="item"><div class="row"><div class="grow"><b>${esc(e.desc)}</b>
+    return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${esc(e.desc)}</b>
     <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
     <div class="small">Divisa tra: ${esc(parts)}</div></div>
     <div class="money">${eur(e.amountCents)}</div></div>
@@ -244,7 +347,7 @@ function balancesHtml(g) {
 }
 function historyHtml(g) {
   const ev = [];
-  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)} pagati da ${esc(memberName(g, e.payerId))}` }));
+  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }));
   g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${eur(p.amountCents)}${p.note ? " · " + esc(p.note) : ""}` }));
   ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   if (!ev.length) return `<div class="card empty">Nessuna attività.</div>`;
@@ -275,7 +378,7 @@ function groupHtml(g) {
 
 /* ---------- Modali e azioni ---------- */
 function openModal(html) { document.getElementById("sheet").innerHTML = html; document.getElementById("modal").classList.add("open"); }
-function closeModal() { document.getElementById("modal").classList.remove("open"); editingExpense = null; }
+function closeModal() { document.getElementById("modal").classList.remove("open"); editingExpense = null; pendingReceipt = null; receiptRemoved = false; }
 document.getElementById("modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
 
 function groupForm() {
@@ -383,7 +486,7 @@ async function copyInvite() {
 }
 
 function expenseForm(id) {
-  const g = group(); editingExpense = id || null;
+  const g = group(); editingExpense = id || null; pendingReceipt = null; receiptRemoved = false;
   const e = id ? g.expenses.find(x => x.id === id) : null;
   const participants = e ? Object.keys(e.shares || {}) : g.members.map(m => m.id);
   const custom = e && e.splitType === "custom";
@@ -401,8 +504,18 @@ function expenseForm(id) {
     <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="€ quota" style="display:${custom ? "block" : "none"}"
       value="${custom && e.shares[m.id] !== undefined ? (e.shares[m.id] / 100).toFixed(2).replace(".", ",") : ""}"></div>`).join("")}
   <p class="muted">Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.</p>
+  <label>Scontrino (facoltativo)</label>
+  <div id="efReceiptBox"></div>
+  <input type="file" id="efReceiptCamera" accept="image/*" capture="environment" style="display:none" onchange="onReceiptFile(this)">
+  <input type="file" id="efReceiptGallery" accept="image/*" style="display:none" onchange="onReceiptFile(this)">
+  <div class="actions">
+    <button type="button" onclick="document.getElementById('efReceiptCamera').click()">📷 Fotografa scontrino</button>
+    <button type="button" onclick="document.getElementById('efReceiptGallery').click()">🖼 Dalla galleria</button>
+  </div>
+  <p class="muted">La foto viene ridimensionata prima del salvataggio.${g.cloud ? " Nei gruppi condivisi lo scontrino è visibile a chi ha il codice invito." : " Resta solo su questo telefono."}</p>
   <div class="actions"><button onclick="closeModal()">Annulla</button>
   <button class="primary" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi spesa"}</button></div>`);
+  updateReceiptPreview();
 }
 function toggleCustom() {
   const custom = document.getElementById("efSplit").value === "custom";
@@ -431,23 +544,38 @@ async function saveExpense() {
     if (sum !== amount) return toast("Le quote sommano " + eur(sum) + ", devono fare " + eur(amount));
   }
   const expenseId = editingExpense || uid();
+  const existing = editingExpense ? g.expenses.find(x => x.id === editingExpense) : null;
   if (g.cloud) {
+    let receiptPath = existing ? (existing.receiptPath || null) : null;
+    let receiptWarning = "";
+    if (pendingReceipt) {
+      try { receiptPath = await uploadReceipt(g, expenseId); }
+      catch (err) { receiptWarning = " Spesa salvata, ma scontrino NON caricato: " + err.message + ". Riprova dalla modifica spesa."; }
+    } else if (receiptRemoved) {
+      if (receiptPath) deleteReceiptFile(receiptPath);
+      receiptPath = null;
+    }
     const data = await cloudOp("cic_upsert_expense", {
       p_code: g.inviteCode,
-      p_expense: { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares }
-    }, editingExpense ? "Spesa modificata" : "Spesa aggiunta");
+      p_expense: { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath }
+    }, (editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
     if (data === undefined) return;
     await refreshCloudGroup(g.inviteCode).catch(() => {});
   } else {
+    const receipt = pendingReceipt ? pendingReceipt.dataUrl
+      : (receiptRemoved ? null : (existing ? (existing.receipt || null) : null));
     if (editingExpense) {
-      const e = g.expenses.find(x => x.id === editingExpense);
-      Object.assign(e, { desc, amountCents: amount, payerId, date, splitType, shares });
-      toast("Spesa modificata");
+      Object.assign(existing, { desc, amountCents: amount, payerId, date, splitType, shares, receipt });
     } else {
-      g.expenses.push({ id: expenseId, desc, amountCents: amount, payerId, date, splitType, shares, createdAt: Date.now() });
-      toast("Spesa aggiunta");
+      g.expenses.push({ id: expenseId, desc, amountCents: amount, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
     }
-    save();
+    if (!save()) {
+      // Memoria del telefono piena (di solito per gli scontrini): salva la spesa senza foto.
+      const saved = g.expenses.find(x => x.id === expenseId);
+      if (saved) saved.receipt = null;
+      if (save()) toast("Spesa salvata, ma scontrino NON salvato: memoria del telefono piena. Elimina qualche scontrino vecchio.");
+      else toast("Salvataggio non riuscito: memoria del telefono piena.");
+    } else toast(editingExpense ? "Spesa modificata" : "Spesa aggiunta");
   }
   closeModal(); view.tab = "spese"; render();
 }
@@ -455,6 +583,7 @@ async function deleteExpense(id) {
   const g = group(), e = g.expenses.find(x => x.id === id);
   if (!confirm("Eliminare la spesa “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
   if (g.cloud) {
+    if (e.receiptPath) deleteReceiptFile(e.receiptPath);
     const data = await cloudOp("cic_delete_expense", { p_code: g.inviteCode, p_expense_id: id }, "Spesa eliminata");
     if (data === undefined) return;
     await refreshCloudGroup(g.inviteCode).catch(() => {});

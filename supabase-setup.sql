@@ -40,9 +40,12 @@ create table if not exists public.cic_expenses (
   expense_date date not null,
   split_type text not null default 'equal' check (split_type in ('equal','custom')),
   shares jsonb not null default '{}'::jsonb,
+  receipt_path text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+-- Per chi aveva già eseguito una versione precedente di questo file:
+alter table public.cic_expenses add column if not exists receipt_path text;
 
 create table if not exists public.cic_payments (
   id uuid primary key,
@@ -100,7 +103,7 @@ as $$
                'id', e.id, 'description', e.description,
                'amount_cents', e.amount_cents, 'payer_id', e.payer_id,
                'expense_date', e.expense_date, 'split_type', e.split_type,
-               'shares', e.shares, 'created_at', e.created_at)
+               'shares', e.shares, 'receipt_path', e.receipt_path, 'created_at', e.created_at)
              order by e.created_at)
       from public.cic_expenses e where e.group_id = g.id), '[]'::jsonb),
     'payments', coalesce((
@@ -235,7 +238,7 @@ begin
     end if;
   end loop;
   insert into public.cic_expenses
-    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares)
+    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path)
   values (
     (p_expense->>'id')::uuid,
     v_group_id,
@@ -244,7 +247,8 @@ begin
     v_payer,
     (p_expense->>'expense_date')::date,
     coalesce(p_expense->>'split_type', 'equal'),
-    coalesce(p_expense->'shares', '{}'::jsonb)
+    coalesce(p_expense->'shares', '{}'::jsonb),
+    nullif(p_expense->>'receipt_path', '')
   )
   on conflict (id) do update set
     description  = excluded.description,
@@ -253,6 +257,7 @@ begin
     expense_date = excluded.expense_date,
     split_type   = excluded.split_type,
     shares       = excluded.shares,
+    receipt_path = excluded.receipt_path,
     updated_at   = now()
   where public.cic_expenses.group_id = v_group_id;
   return public.cic_group_json(v_group_id);
@@ -319,6 +324,52 @@ begin
   return public.cic_group_json(v_group_id);
 end;
 $$;
+
+-- ---------- Scontrini (Supabase Storage) ----------
+-- Bucket pubblico in lettura: la foto si apre con il suo URL, che contiene
+-- codice invito + id spesa (UUID), quindi non è indovinabile né elencabile.
+-- Scrittura/cancellazione: solo se la prima cartella del percorso è un
+-- codice invito esistente (stesso modello di fiducia del resto dell'app).
+insert into storage.buckets (id, name, public)
+values ('scontrini', 'scontrini', true)
+on conflict (id) do update set public = true;
+
+create or replace function public.cic_code_valid(p_code text)
+returns boolean
+language sql
+security definer
+set search_path = public
+as $$
+  select exists (select 1 from public.cic_groups
+                 where invite_code = upper(trim(p_code)));
+$$;
+revoke all on function public.cic_code_valid(text) from public;
+grant execute on function public.cic_code_valid(text) to anon, authenticated;
+
+drop policy if exists "scontrini lettura pubblica" on storage.objects;
+create policy "scontrini lettura pubblica" on storage.objects
+  for select to anon, authenticated
+  using (bucket_id = 'scontrini');
+
+drop policy if exists "scontrini carica con codice" on storage.objects;
+create policy "scontrini carica con codice" on storage.objects
+  for insert to anon, authenticated
+  with check (bucket_id = 'scontrini'
+              and public.cic_code_valid((storage.foldername(name))[1]));
+
+drop policy if exists "scontrini sostituisci con codice" on storage.objects;
+create policy "scontrini sostituisci con codice" on storage.objects
+  for update to anon, authenticated
+  using (bucket_id = 'scontrini'
+         and public.cic_code_valid((storage.foldername(name))[1]))
+  with check (bucket_id = 'scontrini'
+              and public.cic_code_valid((storage.foldername(name))[1]));
+
+drop policy if exists "scontrini elimina con codice" on storage.objects;
+create policy "scontrini elimina con codice" on storage.objects
+  for delete to anon, authenticated
+  using (bucket_id = 'scontrini'
+         and public.cic_code_valid((storage.foldername(name))[1]));
 
 -- Solo le funzioni API sono chiamabili con la anon key.
 revoke all on function public.cic_group_id(text)    from public, anon, authenticated;

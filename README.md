@@ -16,6 +16,11 @@ Gruppi e persone, spese con descrizione/importo/chi ha pagato/data/
 partecipanti, divisione in parti uguali o a quote personalizzate, saldi,
 rimborsi minimi per pareggiare, "segna come pagato", pagamenti manuali,
 storico, modifica/elimina spesa, condivisione del riepilogo e dell'invito.
+A ogni spesa puoi **allegare la foto dello scontrino** (fotocamera o
+galleria): viene ridimensionata sul telefono, mostrata come miniatura nello
+storico e ingrandibile con un tocco. Nei gruppi condivisi lo scontrino
+sta su Supabase Storage (bucket `scontrini`) ed è visibile a chi ha il
+codice invito; in modalità locale resta solo su quel telefono.
 
 L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
 20 secondi quando è aperta, quando torna in primo piano e con il pulsante
@@ -34,7 +39,10 @@ L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
 4. Apri il file **`supabase-setup.sql`** di questa cartella, copia **tutto**
    il contenuto, incollalo nell'editor e premi **Run**.
    Deve finire senza errori. (Puoi rieseguirlo quando vuoi: non cancella i
-   dati esistenti.)
+   dati esistenti.) Questo crea anche il bucket Storage **`scontrini`**
+   per le foto degli scontrini: non devi crearlo a mano. Se avevi già
+   eseguito una versione precedente del file, rieseguilo: aggiunge solo
+   il campo scontrino e il bucket, senza toccare i dati.
 5. Nel menu apri **Project Settings → API** e copia due valori:
    - **Project URL** (tipo `https://abcdefghijklm.supabase.co`)
    - **anon public** key (una lunga stringa che inizia con `eyJ...`)
@@ -139,6 +147,10 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
   restano solo su quel telefono anche dopo la configurazione: per
   condividerli, ricreali come gruppi nuovi e reinserisci le spese, oppure
   usa "Condividi riepilogo" come copia di sicurezza.
+- Gli scontrini occupano spazio: in modalità locale stanno nella memoria
+  del browser del telefono (se si riempie, l'app salva la spesa senza foto
+  e te lo segnala); nei gruppi condivisi stanno nello Storage gratuito
+  Supabase (1 GB nel piano free: centinaia di scontrini ridimensionati).
 - Piano gratuito Supabase: più che sufficiente per gruppi di persone.
   Nota: i progetti gratuiti Supabase vengono **messi in pausa dopo circa
   una settimana di inattività**; in quel caso riattiva il progetto dal
