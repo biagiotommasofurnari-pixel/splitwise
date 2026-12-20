@@ -183,3 +183,11 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 | `manifest.webmanifest`, `sw.js`, `icons/` | Installazione sulla schermata home |
 | `.nojekyll` | Dice a GitHub Pages di pubblicare i file così come sono |
 | `README.md` | Queste istruzioni |
+
+## Valute estere e scontrini in altre lingue
+
+- In ogni spesa puoi scegliere la valuta (EUR predefinita, più USD, GBP, CHF, JPY e le principali). L'app propone il tasso in euro alla data della spesa da fonti gratuite senza chiave (BCE via Frankfurter; per valute fuori dal paniere BCE, currency-api). Il tasso è sempre modificabile a mano: utile per usare il cambio applicato dalla carta. Se sei offline o il tasso non è disponibile, inseriscilo tu.
+- Saldi, divisioni e rimborsi restano sempre in euro. Nell'elenco e nello storico vedi importo originale, tasso e controvalore in euro.
+- Lo scontrino può essere in inglese, tedesco, francese, spagnolo o portoghese: scegli la lingua nel modulo (predefinito italiano+inglese) e l'app prova a riconoscere totale, valuta e data, anche con formati come 1,234.56 o 1.234,56. Controlla sempre i valori proposti prima di salvare.
+- **Aggiornamento database**: per salvare spese in valuta estera nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (aggiunge le colonne valuta senza perdere dati). Finché non lo fai, le spese in euro continuano a salvarsi e quelle in valuta estera danno un avviso chiaro senza essere salvate.
+- Limiti: i tassi gratuiti sono indicativi (BCE, giorni lavorativi; nei weekend/festivi vale l'ultimo disponibile) e possono differire dal cambio di carta/banca. L'OCR su scontrini sbiaditi o foto mosse può sbagliare importo o valuta.

@@ -46,6 +46,13 @@ create table if not exists public.cic_expenses (
 );
 -- Per chi aveva già eseguito una versione precedente di questo file:
 alter table public.cic_expenses add column if not exists receipt_path text;
+-- Valute estere: amount_cents resta sempre l'importo in EURO (saldi/divisioni),
+-- qui l'originale e il tasso usato (euro per 1 unità di valuta).
+alter table public.cic_expenses add column if not exists currency text not null default 'EUR';
+alter table public.cic_expenses add column if not exists original_amount_cents bigint;
+alter table public.cic_expenses add column if not exists exchange_rate numeric;
+update public.cic_expenses set original_amount_cents = amount_cents, exchange_rate = 1
+ where original_amount_cents is null;
 
 create table if not exists public.cic_payments (
   id uuid primary key,
@@ -103,7 +110,7 @@ as $$
                'id', e.id, 'description', e.description,
                'amount_cents', e.amount_cents, 'payer_id', e.payer_id,
                'expense_date', e.expense_date, 'split_type', e.split_type,
-               'shares', e.shares, 'receipt_path', e.receipt_path, 'created_at', e.created_at)
+               'shares', e.shares, 'receipt_path', e.receipt_path, 'currency', coalesce(e.currency,'EUR'), 'original_amount_cents', coalesce(e.original_amount_cents, e.amount_cents), 'exchange_rate', coalesce(e.exchange_rate,1), 'created_at', e.created_at)
              order by e.created_at)
       from public.cic_expenses e where e.group_id = g.id), '[]'::jsonb),
     'payments', coalesce((
@@ -238,7 +245,7 @@ begin
     end if;
   end loop;
   insert into public.cic_expenses
-    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path)
+    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path, currency, original_amount_cents, exchange_rate)
   values (
     (p_expense->>'id')::uuid,
     v_group_id,
@@ -248,7 +255,10 @@ begin
     (p_expense->>'expense_date')::date,
     coalesce(p_expense->>'split_type', 'equal'),
     coalesce(p_expense->'shares', '{}'::jsonb),
-    nullif(p_expense->>'receipt_path', '')
+    nullif(p_expense->>'receipt_path', ''),
+    coalesce(nullif(p_expense->>'currency',''), 'EUR'),
+    coalesce((p_expense->>'original_amount_cents')::bigint, (p_expense->>'amount_cents')::bigint),
+    coalesce((p_expense->>'exchange_rate')::numeric, 1)
   )
   on conflict (id) do update set
     description  = excluded.description,
@@ -258,6 +268,9 @@ begin
     split_type   = excluded.split_type,
     shares       = excluded.shares,
     receipt_path = excluded.receipt_path,
+    currency = excluded.currency,
+    original_amount_cents = excluded.original_amount_cents,
+    exchange_rate = excluded.exchange_rate,
     updated_at   = now()
   where public.cic_expenses.group_id = v_group_id;
   return public.cic_group_json(v_group_id);

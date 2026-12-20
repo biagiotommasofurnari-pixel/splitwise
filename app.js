@@ -32,12 +32,45 @@ function save() {
 }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function eur(cents) { return (cents / 100).toLocaleString("it-IT", { style: "currency", currency: "EUR" }); }
+const CURRENCIES = [
+ ["EUR","€","Euro"],["USD","$","Dollaro USA"],["GBP","£","Sterlina"],["CHF","CHF","Franco svizzero"],
+ ["JPY","¥","Yen"],["SEK","kr","Corona svedese"],["NOK","kr","Corona norvegese"],["DKK","kr","Corona danese"],
+ ["PLN","zł","Złoty"],["CZK","Kč","Corona ceca"],["HUF","Ft","Fiorino"],["RON","lei","Leu rumeno"],
+ ["BGN","лв","Lev bulgaro"],["TRY","₺","Lira turca"],["AED","د.إ","Dirham EAU"],["THB","฿","Baht"],
+ ["AUD","A$","Dollaro australiano"],["CAD","C$","Dollaro canadese"],["BRL","R$","Real"],["MXN","Mex$","Peso messicano"],
+ ["ZAR","R","Rand"],["INR","₹","Rupia"],["CNY","¥","Yuan"],["KRW","₩","Won"],["HKD","HK$","Dollaro Hong Kong"],
+ ["NZD","NZ$","Dollaro neozelandese"],["SGD","S$","Dollaro Singapore"],["ISK","kr","Corona islandese"],["ILS","₪","Shekel"]];
+const CUR = Object.fromEntries(CURRENCIES.map(c=>[c[0],{sym:c[1],name:c[2]}]));
+function fmtMoney(cents, code) {
+  try { return (cents/100).toLocaleString("it-IT",{style:"currency",currency:code||"EUR"}); }
+  catch(e){ return (cents/100).toFixed(2).replace(".",",")+" "+(code||"EUR"); }
+}
+function convertToEurCents(originalCents, rate){ return Math.round(originalCents * rate); }
+async function fetchRate(code, date) {
+  if (code==="EUR") return {rate:1, date, source:"euro"};
+  const d = date || today();
+  try { // Frankfurter / BCE, gratuito senza chiave
+    const r = await fetch("https://api.frankfurter.dev/v1/"+d+"?base="+code+"&symbols=EUR");
+    if (r.ok) { const j=await r.json(); if (j.rates && j.rates.EUR) return {rate:j.rates.EUR, date:j.date, source:"BCE (Frankfurter)"}; }
+  } catch(e){}
+  // Valute fuori dal paniere BCE (AED, MXN, BGN...): currency-api gratuita
+  const base=code.toLowerCase();
+  for (const host of ["https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@"+d+"/v1/currencies/"+base+".json",
+                      "https://latest.currency-api.pages.dev/v1/currencies/"+base+".json"]) {
+    try { const r=await fetch(host); if(!r.ok) continue; const j=await r.json();
+      const rate=j[base] && j[base].eur; if(rate) return {rate, date:j.date||d, source:"currency-api"}; } catch(e){}
+  }
+  throw new Error("tasso non disponibile");
+}
 function parseMoney(v) {
   if (typeof v === "number") return Math.round(v * 100);
   v = String(v || "").trim().replace(/\s/g, "").replace("€", "");
   if (!v) return NaN;
-  if (v.includes(",") && v.includes(".")) v = v.replace(/\./g, "").replace(",", ".");
-  else v = v.replace(",", ".");
+  if (v.includes(",") && v.includes(".")) {
+    // 1.234,56 (EU) oppure 1,234.56 (US): decide l'ultimo separatore.
+    if (v.lastIndexOf(",") > v.lastIndexOf(".")) v = v.replace(/\./g, "").replace(",", ".");
+    else v = v.replace(/,/g, "");
+  } else v = v.replace(",", ".");
   const n = Number(v); return isFinite(n) ? Math.round(n * 100) : NaN;
 }
 function fmtDate(d) { if (!d) return ""; const p = String(d).slice(0, 10).split("-"); return p.length === 3 ? p[2] + "/" + p[1] + "/" + p[0] : d; }
@@ -73,7 +106,7 @@ function cloudGroupFromServer(g) {
     expenses: (g.expenses || []).map(e => ({
       id: e.id, desc: e.description, amountCents: e.amount_cents, payerId: e.payer_id,
       date: String(e.expense_date).slice(0, 10), splitType: e.split_type,
-      shares: e.shares || {}, receiptPath: e.receipt_path || null, createdAt: Date.parse(e.created_at) || 0
+      shares: e.shares || {}, receiptPath: e.receipt_path || null, currency: e.currency || "EUR", originalAmountCents: e.original_amount_cents ?? e.amount_cents, exchangeRate: e.exchange_rate != null ? Number(e.exchange_rate) : 1, createdAt: Date.parse(e.created_at) || 0
     })),
     payments: (g.payments || []).map(p => ({
       id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents,
@@ -167,7 +200,7 @@ let ocrToken = 0;
 function parseReceiptText(text) {
   // Normalizza le confusioni OCR più comuni senza stravolgere il testo.
   const raw = String(text || "")
-    .replace(/[€£]/g, "€")
+    .replace(/£/g, " GBP ")
     .replace(/(\d)\s*[-–—]\s*(\d{1,2})\s*[-–—]\s*(\d{4}|\d{2})\b/g, "$1-$2-$3");
   const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
@@ -186,17 +219,18 @@ function parseReceiptText(text) {
   function amountsIn(line) {
     const s = fixDigits(line);
     const out = [];
-    const re = /(-)?\s*(?:€|EUR)?\s*(?:(\d{1,3}(?:[.\s]\d{3})+)[,.]\s?(\d{2})|(\d+)[,.]\s?(\d{2})|(\d+)[,.](\d)(?!\d)|(\d+)\s+(\d{2})(?!\d)|(\d{3,6}))\s*(?:€|EUR)?/gi;
+    const re = /(-)?\s*(?:€|\$|£|¥|₹|₩|฿|₺|EUR|USD|GBP|CHF|JPY|SEK|NOK|DKK|PLN|CZK|HUF|RON|BGN|TRY|AED|THB|AUD|CAD|BRL|MXN|ZAR|INR|CNY|KRW|kr|zł|Kč|Ft|lei)?\s*(?:(\d{1,3}(?:,\d{3})+)\.(\d{2})|(\d{1,3}(?:[.\s]\d{3})+)[,.]\s?(\d{2})|(\d+)[,.]\s?(\d{2})|(\d+)[,.](\d)(?!\d)|(\d+)\s+(\d{2})(?!\d)|(\d{3,6}))\s*(?:€|\$|£|¥|₹|₩|฿|₺|EUR|USD|GBP|CHF|JPY|SEK|NOK|DKK|PLN|CZK|HUF|RON|BGN|TRY|AED|THB|AUD|CAD|BRL|MXN|ZAR|INR|CNY|KRW|kr|zł|Kč|Ft|lei)?/gi;
     let m;
     while ((m = re.exec(s))) {
       if (m[1] === "-") continue; // sconti/importi negativi
       let cents = null, kind = "standard";
-      if (m[2] !== undefined) cents = parseInt(m[2].replace(/[.\s]/g, ""), 10) * 100 + parseInt(m[3], 10);
-      else if (m[4] !== undefined) cents = parseInt(m[4], 10) * 100 + parseInt(m[5], 10);
-      else if (m[6] !== undefined) { cents = parseInt(m[6], 10) * 100 + parseInt(m[7], 10) * 10; kind = "onedec"; }
-      else if (m[8] !== undefined) { cents = parseInt(m[8], 10) * 100 + parseInt(m[9], 10); kind = "space"; }
-      else if (m[10] !== undefined) { cents = parseInt(m[10], 10); kind = "bare"; }
-      if (cents > 0 && cents <= 10000000)
+      if (m[2] !== undefined) cents = parseInt(m[2].replace(/,/g, ""), 10) * 100 + parseInt(m[3], 10); // 1,234.56
+      else if (m[4] !== undefined) cents = parseInt(m[4].replace(/[.\s]/g, ""), 10) * 100 + parseInt(m[5], 10); // 1.234,56
+      else if (m[6] !== undefined) cents = parseInt(m[6], 10) * 100 + parseInt(m[7], 10);
+      else if (m[8] !== undefined) { cents = parseInt(m[8], 10) * 100 + parseInt(m[9], 10) * 10; kind = "onedec"; }
+      else if (m[10] !== undefined) { cents = parseInt(m[10], 10) * 100 + parseInt(m[11], 10); kind = "space"; }
+      else if (m[12] !== undefined) { cents = parseInt(m[12], 10); kind = "bare"; }
+      if (cents > 0 && cents <= 100000000)
         out.push({ cents, kind, pos: m.index, text: m[0] });
     }
     // Un "3 55" dentro una data/ora (04 12 2026, 17 39) non è un importo.
@@ -207,7 +241,7 @@ function parseReceiptText(text) {
   }
   const kindPenalty = { standard: 0, space: 8, onedec: 15, bare: 25 };
   // Righe da non usare mai come totale (ma "Pagamento contante" è il totale).
-  const excludedRe = /\b(iva|di cui|sub\s?totale|resto|sconto|punti|imponibile|aliquota|saldo|tel|p\.?\s?iva|documento\s*n|reg\.|matricola)\b/i;
+  const excludedRe = /\b(iva|vat|mwst|tva|btw|di cui|sub\s?totale|subtotal|zwischensumme|sous-total|subtotal|resto|change|wechselgeld|monnaie|vueltas|troco|sconto|discount|rabatt|remise|descuento|desconto|punti|points|imponibile|aliquota|saldo|tel|p\.?\s?iva|documento\s*n|reg\.|matricola|cash|bar|especes|efectivo|dinheiro)\b/i;
   function keywordScore(line) {
     // Parole chiave tolleranti alle storpiature OCR (T0TALE, IMP0RT0...).
     const low = line.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
@@ -220,6 +254,15 @@ function parseReceiptText(text) {
     if (/\btot\.?\b/.test(low)) return 82;
     if (/\bimporto\b/.test(low)) return 72;
     if (/\bpagato\b|\bpagamento\b/.test(low)) return 62;
+    // Inglese / tedesco / francese / spagnolo / portoghese
+    if (/grand\s+total|total\s+(due|amount|payable)|amount\s+due|balance\s+due/.test(low)) return 110;
+    if (/gesamt(betrag|summe)?|summe|zu\s+zahlen|zahlbetrag|rechnungsbetrag/.test(low)) return 108;
+    if (/total\s+a\s+payer|montant\s+(total|a\s+payer|du)|net\s+a\s+payer/.test(low)) return 108;
+    if (/importe\s+total|total\s+a\s+pagar|a\s+pagar/.test(low)) return 108;
+    if (/valor\s+total|total\s+a\s+pagar|montante/.test(low)) return 108;
+    if (/\btotal\b/.test(low) && !/sub/.test(low)) return 95;
+    if (/\b(montant|importe|betrag|amount|valor)\b/.test(low)) return 72;
+    if (/\b(paid|paye|pagado|pago|bezahlt|zahlung|payment|paiement)\b/.test(low)) return 62;
     return 0;
   }
   const lineInfo = lines.map((line, i) => ({
@@ -282,7 +325,7 @@ function parseReceiptText(text) {
   const amountScore = amountCents ? best.score : 0;
   const amountFallback = !!(amountCents && best.fallback);
   let date = null;
-  const months = { gen:1, feb:2, mar:3, apr:4, mag:5, giu:6, lug:7, ago:8, set:9, ott:10, nov:11, dic:12 };
+  const months = { gen:1, jan:1, ene:1, feb:2, fev:2, mar:3, apr:4, avr:4, abr:4, mag:5, may:5, mai:5, giu:6, jun:6, lug:7, jul:7, ago:8, aug:8, aou:8, set:9, sep:9, ott:10, oct:10, out:10, nov:11, dic:12, dec:12, dez:12 };
   function validDate(d, m, y) {
     if (y < 100) y += 2000;
     if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
@@ -292,19 +335,41 @@ function parseReceiptText(text) {
   }
   // Tutte le date plausibili: preferisci la più recente non futura (oltre 1 giorno).
   const dateCands = [];
+  const iso = raw.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  if (iso) { const v = validDate(+iso[3], +iso[2], +iso[1]); if (v) dateCands.push(v); }
   const dre = /\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})\b/g;
   let dm;
   while ((dm = dre.exec(raw))) { const v = validDate(+dm[1], +dm[2], +dm[3]); if (v) dateCands.push(v); }
   if (!dateCands.length) {
-    dm = raw.match(/\b(\d{1,2})\s+(gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*\.?\s+(\d{4}|\d{2})\b/i);
-    if (dm) { const v = validDate(+dm[1], months[dm[2].toLowerCase()], +dm[3]); if (v) dateCands.push(v); }
+    dm = raw.match(/\b(\d{1,2})[\s\-\.](jan|gen|ene|feb|fev|mar|apr|avr|abr|mag|may|mai|giu|jun|lug|jul|ago|aug|aou|set|sep|ott|oct|out|nov|dic|dec|dez)[a-z]*\.?[\s\-\.,]+(\d{4}|\d{2})\b/i)
+      || raw.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/i);
+    if (dm) { const v = /^\d/.test(dm[1]) ? validDate(+dm[1], months[dm[2].toLowerCase()], +dm[3])
+                                       : validDate(+dm[2], months[dm[1].toLowerCase()], +dm[3]);
+              if (v) dateCands.push(v); }
   }
   if (dateCands.length) {
     const limit = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
     const past = dateCands.filter(d => d <= limit).sort();
     date = past.length ? past[past.length - 1] : dateCands.sort()[0];
   }
-  return { amountCents, amountScore, amountFallback, date };
+  let currency = null;
+  const curPatterns = [["EUR",/€|\bEUR\b|\beuro/i],["USD",/\$|\bUSD\b|\bdollars?\b/i],["GBP",/£|\bGBP\b|\bpounds?\b/i],
+   ["CHF",/\bCHF\b|\bfranken\b/i],["JPY",/¥|\bJPY\b|\byen\b/i],["SEK",/\bSEK\b/i],["NOK",/\bNOK\b/i],["DKK",/\bDKK\b/i],
+   ["PLN",/zł|\bPLN\b|\bzloty/i],["CZK",/Kč|\bCZK\b/i],["HUF",/\bHUF\b|\bforint/i],["RON",/\bRON\b|\blei\b/i],
+   ["BGN",/лв|\bBGN\b/i],["TRY",/₺|\bTRY\b/i],["AED",/\bAED\b|\bdirham/i],["THB",/฿|\bTHB\b|\bbaht/i],
+   ["AUD",/A\$|\bAUD\b/i],["CAD",/C\$|\bCAD\b/i],["BRL",/R\$|\bBRL\b|\breais\b/i],["MXN",/\bMXN\b|\bpesos\b/i],
+   ["ZAR",/\bZAR\b|\brand\b/i],["INR",/₹|\bINR\b|\brupees?\b/i],["CNY",/\bCNY\b|\byuan\b/i],["KRW",/₩|\bKRW\b|\bwon\b/i]];
+  // La valuta vicino all'importo scelto / alle parole chiave pesa di più.
+  const kwText = lineInfo.filter(x=>x.kw>=62).map(x=>x.line).join(" ");
+  // Prima i codici espliciti (MXN, BRL...) che vincono sul simbolo $ generico.
+  for (const [code] of curPatterns) if (code!=="EUR" && new RegExp("\\b"+code+"\\b","i").test(kwText)) { currency = code; break; }
+  if (!currency) for (const [code,re] of [...curPatterns].sort((a,b)=>(a[0]==="USD"||a[0]==="EUR"?1:0)-(b[0]==="USD"||b[0]==="EUR"?1:0)))
+    if (re.test(kwText)) { currency = code; break; }
+  if (!currency) { let bestN=0; for (const [code,re] of curPatterns) {
+    const n=(raw.match(new RegExp(re.source,"gi"))||[]).length;
+    if (n>bestN){bestN=n;currency=code;} } }
+  if (!currency && /totale|importo|pagato|scontrino/.test(raw.toLowerCase())) currency = "EUR";
+  return { amountCents, amountScore, amountFallback, date, currency };
 }
 // Punteggio per scegliere l'orientamento migliore tra più letture OCR.
 function scoreOcrResult(r) {
@@ -315,7 +380,8 @@ function scoreOcrResult(r) {
   if (f.date) s += 80;
   s += Math.max(0, Math.min(100, r.confidence || 0)) * 0.5;
   const t = String(r.text || "").toLowerCase();
-  if (/totale|importo|scontrino|documento/.test(t)) s += 20;
+  if (/totale|importo|scontrino|documento|total|gesamt|montant|importe|receipt|rechnung/.test(t)) s += 20;
+  if (f.currency && f.currency !== "EUR") s += 15;
   s += Math.min(t.replace(/[^a-zà-ù]/g, "").length, 400) / 40;
   return s;
 }
@@ -400,7 +466,9 @@ async function readReceiptOcr(file, token) {
       setOcrStatus("Lettura scontrino in corso… " + (i + 1) + "/" + variants.length +
                    (v.angle ? " (provo a girarlo)" : "") + " — puoi intanto compilare a mano.");
       try {
-        const { data } = await T.recognize(v.canvas, "ita", {
+        const langEl = document.getElementById("efOcrLang");
+        const lang = (langEl && langEl.value) || "ita+eng";
+        const { data } = await T.recognize(v.canvas, lang, {
           logger: m => { if (token === ocrToken && m.status === "recognizing text")
             setOcrStatus("Lettura scontrino in corso… " + (i + 1) + "/" + variants.length +
                          " · " + Math.round((m.progress || 0) * 100) + "%"); }
@@ -419,11 +487,18 @@ async function readReceiptOcr(file, token) {
     const dateEl = document.getElementById("efDate");
     if (!amtEl || !dateEl) return;
     const applied = [];
+    if (found.currency && CUR[found.currency]) {
+      const curEl = document.getElementById("efCurrency");
+      if (curEl && curEl.value !== found.currency &&
+          (!amtEl.value.trim() || confirm("Sullo scontrino leggo la valuta " + found.currency + ". La imposto?"))) {
+        curEl.value = found.currency; applied.push("valuta"); onCurrencyChange();
+      }
+    }
     if (found.amountCents) {
       const val = (found.amountCents / 100).toFixed(2).replace(".", ",");
       if (!amtEl.value.trim()) { amtEl.value = val; applied.push("importo"); }
       else if (parseMoney(amtEl.value) !== found.amountCents &&
-               confirm("Sullo scontrino leggo un importo di " + eur(found.amountCents) +
+               confirm("Sullo scontrino leggo un importo di " + fmtMoney(found.amountCents, found.currency || "EUR") +
                        ", diverso da quello inserito. Lo sostituisco?")) {
         amtEl.value = val; applied.push("importo");
       }
@@ -438,8 +513,7 @@ async function readReceiptOcr(file, token) {
       }
     }
     if (applied.length) {
-      const what = applied.length > 1 ? "importo e data riconosciuti"
-        : applied[0] === "importo" ? "importo riconosciuto" : "data riconosciuta";
+      const what = applied.join(", ") + (applied.length > 1 ? " riconosciuti" : " riconosciuto/a");
       let msg = "✅ " + what + " dallo scontrino: controlla prima di salvare.";
       if (found.amountFallback && applied.includes("importo"))
         msg += " L'importo è una proposta da controllare bene.";
@@ -458,7 +532,7 @@ async function readReceiptOcr(file, token) {
   }
 }
 if (typeof module !== "undefined" && module.exports)
-  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult };
+  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult, convertToEurCents, CURRENCIES };
 async function onReceiptFile(input) {
   const file = input.files && input.files[0];
   input.value = "";
@@ -621,7 +695,7 @@ function expensesHtml(g) {
     return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${esc(e.desc)}</b>
     <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
     <div class="small">Divisa tra: ${esc(parts)}</div></div>
-    <div class="money">${eur(e.amountCents)}</div></div>
+    <div class="money">${eur(e.amountCents)}${e.currency && e.currency!=="EUR" ? `<div class="muted">${fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)} · tasso ${Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})}</div>` : ""}</div></div>
     <div class="actions"><button onclick="expenseForm('${e.id}')">Modifica</button>
     <button class="warn" onclick="deleteExpense('${e.id}')">Elimina</button></div></div>`;
   }).join("") + `</div>`;
@@ -646,7 +720,7 @@ function balancesHtml(g) {
 }
 function historyHtml(g) {
   const ev = [];
-  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }));
+  g.expenses.forEach(e => ev.push({ date: e.date, createdAt: e.createdAt, html: `<b>Spesa:</b> ${esc(e.desc)} — ${eur(e.amountCents)}${e.currency && e.currency!=="EUR" ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }));
   g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${eur(p.amountCents)}${p.note ? " · " + esc(p.note) : ""}` }));
   ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   if (!ev.length) return `<div class="card empty">Nessuna attività.</div>`;
@@ -791,9 +865,18 @@ function expenseForm(id) {
   const custom = e && e.splitType === "custom";
   openModal(`<h2>${e ? "Modifica spesa" : "Nuova spesa"}</h2>
   <label>Descrizione</label><input id="efDesc" placeholder="Es. Cena, benzina, hotel" value="${e ? esc(e.desc) : ""}">
-  <label>Importo in euro</label><input id="efAmount" inputmode="decimal" placeholder="Es. 42,50" value="${e ? (e.amountCents / 100).toFixed(2).replace(".", ",") : ""}">
+  <label>Importo</label><input id="efAmount" inputmode="decimal" placeholder="Es. 42,50" oninput="updateConversion()" value="${e ? ((e.originalAmountCents ?? e.amountCents) / 100).toFixed(2).replace(".", ",") : ""}">
+  <label>Valuta</label><select id="efCurrency" onchange="onCurrencyChange()">
+    ${CURRENCIES.map(c=>`<option value="${c[0]}" ${((e&&e.currency)||"EUR")===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
+  <div id="efRateBox" style="display:${e&&e.currency&&e.currency!=="EUR"?"block":"none"}">
+    <label>Tasso: 1 unità = … euro (modificabile)</label>
+    <input id="efRate" inputmode="decimal" placeholder="Es. 0,92" oninput="updateConversion()" value="${e&&e.exchangeRate?String(e.exchangeRate).replace(".",","):""}">
+    <p class="muted" id="efRateInfo"></p>
+    <div class="actions"><button type="button" onclick="refreshRate()">Aggiorna tasso alla data della spesa</button></div>
+  </div>
+  <p class="muted" id="efConverted"></p>
   <label>Chi ha pagato</label><select id="efPayer">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
-  <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}">
+  <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}" onchange="onCurrencyChange()">
   <label>Divisione</label><select id="efSplit" onchange="toggleCustom()">
     <option value="equal" ${!custom ? "selected" : ""}>In parti uguali</option>
     <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select>
@@ -811,26 +894,64 @@ function expenseForm(id) {
     <button type="button" onclick="document.getElementById('efReceiptCamera').click()">📷 Fotografa scontrino</button>
     <button type="button" onclick="document.getElementById('efReceiptGallery').click()">🖼 Dalla galleria</button>
   </div>
+  <label>Lingua scontrino</label><select id="efOcrLang">
+    <option value="ita+eng" selected>Italiano + inglese (automatico)</option>
+    <option value="eng">Inglese</option><option value="deu">Tedesco</option>
+    <option value="fra">Francese</option><option value="spa">Spagnolo</option>
+    <option value="por">Portoghese</option><option value="ita">Solo italiano</option></select>
   <p class="muted" id="efOcrStatus" role="status" aria-live="polite"></p>
   <p class="muted">La foto viene ridimensionata prima del salvataggio. L'app prova a leggere importo e data sul telefono: controllali sempre prima di salvare.${g.cloud ? " Nei gruppi condivisi lo scontrino è visibile a chi ha il codice invito." : " Resta solo su questo telefono."}</p>
   <div class="actions"><button onclick="closeModal()">Annulla</button>
   <button class="primary" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi spesa"}</button></div>`);
-  updateReceiptPreview();
+  updateReceiptPreview(); updateConversion();
 }
 function toggleCustom() {
   const custom = document.getElementById("efSplit").value === "custom";
   document.querySelectorAll(".efQuote").forEach(x => x.style.display = custom ? "block" : "none");
 }
+function efCurrency(){ const el=document.getElementById("efCurrency"); return el?el.value:"EUR"; }
+function efRate(){ const el=document.getElementById("efRate"); const v=el?parseFloat(String(el.value).replace(",",".")):NaN; return isFinite(v)&&v>0?v:NaN; }
+function updateConversion(){
+  const box=document.getElementById("efConverted"); if(!box) return;
+  const code=efCurrency(), orig=parseMoney(document.getElementById("efAmount").value);
+  if(code==="EUR"){ box.textContent=""; return; }
+  const rate=efRate();
+  box.textContent = isFinite(orig)&&orig>0&&isFinite(rate)
+    ? fmtMoney(orig,code)+" = "+eur(convertToEurCents(orig,rate))+" (saldi e divisioni in euro)"
+    : "Inserisci importo e tasso per vedere la conversione in euro.";
+}
+async function refreshRate(){
+  const code=efCurrency(); if(code==="EUR") return;
+  const info=document.getElementById("efRateInfo");
+  const date=(document.getElementById("efDate")||{}).value||today();
+  if(info) info.textContent="Cerco il tasso…";
+  try{ const r=await fetchRate(code,date);
+    document.getElementById("efRate").value=String(r.rate).replace(".",",");
+    if(info) info.textContent="Tasso "+r.source+" del "+fmtDate(r.date)+". Puoi correggerlo a mano.";
+  }catch(e){ if(info) info.textContent="Tasso non disponibile (offline?): inseriscilo a mano, es. dal cambio applicato dalla carta."; }
+  updateConversion();
+}
+function onCurrencyChange(){
+  const code=efCurrency(), box=document.getElementById("efRateBox");
+  if(box) box.style.display = code==="EUR" ? "none" : "block";
+  if(code!=="EUR" && !isFinite(efRate())) refreshRate(); else updateConversion();
+}
 async function saveExpense() {
   const g = group();
   const desc = document.getElementById("efDesc").value.trim();
-  const amount = parseMoney(document.getElementById("efAmount").value);
+  const originalAmount = parseMoney(document.getElementById("efAmount").value);
+  const currency = efCurrency();
+  const exchangeRate = currency==="EUR" ? 1 : efRate();
+  const amount = isFinite(originalAmount) && isFinite(exchangeRate)
+    ? convertToEurCents(originalAmount, exchangeRate) : NaN;
   const payerId = document.getElementById("efPayer").value;
   const date = document.getElementById("efDate").value || today();
   const splitType = document.getElementById("efSplit").value;
   const ids = [...document.querySelectorAll(".efPart:checked")].map(x => x.value);
   if (!desc) return toast("Scrivi la descrizione");
-  if (!isFinite(amount) || amount <= 0) return toast("Importo non valido");
+  if (!isFinite(originalAmount) || originalAmount <= 0) return toast("Importo non valido");
+  if (currency!=="EUR" && !isFinite(exchangeRate)) return toast("Inserisci il tasso di cambio in euro (o tocca Aggiorna tasso)");
+  if (!isFinite(amount) || amount <= 0) return toast("Importo convertito non valido");
   if (!ids.length) return toast("Scegli almeno un partecipante");
   let shares;
   if (splitType === "equal") shares = equalShares(amount, ids);
@@ -855,19 +976,31 @@ async function saveExpense() {
       if (receiptPath) deleteReceiptFile(receiptPath);
       receiptPath = null;
     }
-    const data = await cloudOp("cic_upsert_expense", {
-      p_code: g.inviteCode,
-      p_expense: { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath }
-    }, (editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
-    if (data === undefined) return;
+    const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
+    let data;
+    try { data = await rpc("cic_upsert_expense", { p_code: g.inviteCode, p_expense: payload }); }
+    catch (err) {
+      // Database non ancora aggiornato con le colonne valuta:
+      if (/currency|original_amount|exchange_rate|column|schema cache/i.test(err.message) && currency==="EUR") {
+        const { currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
+        data = await cloudOp("cic_upsert_expense", { p_code: g.inviteCode, p_expense: legacy },
+          (editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
+      } else if (/currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
+        return toast("Per salvare spese in valuta estera devi prima rieseguire supabase-setup.sql aggiornato su Supabase. La spesa NON è stata salvata.");
+      } else return toast("Non salvato online: " + err.message);
+      if (data === undefined) return;
+      await refreshCloudGroup(g.inviteCode).catch(() => {});
+      closeModal(); view.tab = "spese"; render(); return;
+    }
+    toast((editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
     await refreshCloudGroup(g.inviteCode).catch(() => {});
   } else {
     const receipt = pendingReceipt ? pendingReceipt.dataUrl
       : (receiptRemoved ? null : (existing ? (existing.receipt || null) : null));
     if (editingExpense) {
-      Object.assign(existing, { desc, amountCents: amount, payerId, date, splitType, shares, receipt });
+      Object.assign(existing, { desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt });
     } else {
-      g.expenses.push({ id: expenseId, desc, amountCents: amount, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
+      g.expenses.push({ id: expenseId, desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
     }
     if (!save()) {
       // Memoria del telefono piena (di solito per gli scontrini): salva la spesa senza foto.
