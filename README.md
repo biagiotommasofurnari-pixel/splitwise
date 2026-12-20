@@ -197,10 +197,10 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 - Nel modulo spesa, in Divisione scegli **Tutto a carico di** e seleziona una o più persone: l'intera spesa è a carico loro, ripartita in parti uguali solo tra i selezionati. Esempio: Tommaso paga, ma è tutto a carico di Massimo; oppure in parti uguali solo tra Massimo e un altro.
 - Chi ha pagato è escluso dalla divisione, salvo selezionarlo esplicitamente. Nello storico leggi "tutto a carico di …" e i saldi si aggiornano di conseguenza.
 
-## Conti in valuta straniera (es. vacanza in dollari)
+## Conti in valuta straniera (qualsiasi valuta supportata)
 
-- Alla creazione del gruppo, o dalla scheda **Gruppo** prima di inserire spese, imposta la **Valuta dei conti** (es. USD). Da quel momento spese, saldi e rimborsi restano in quella valuta, senza conversione continua in euro.
-- Una spesa in valuta diversa dai conti (es. euro in un gruppo in dollari) viene convertita nei conti con il tasso proposto e modificabile, come già avveniva al contrario nei gruppi in euro.
+- Alla creazione del gruppo, o dalla scheda **Gruppo** prima di inserire spese, imposta la **Valuta dei conti**: vale per **tutte le valute straniere supportate** (USD, CHF, GBP, JPY, ecc.), non solo i dollari. Qualsiasi valuta scelta resta la valuta di spese, saldi e rimborsi, senza conversione continua in euro.
+- Una spesa in valuta diversa dai conti (es. euro in un gruppo in franchi) viene convertita nei conti con il tasso proposto e modificabile, come già avveniva al contrario nei gruppi in euro.
 - Quando decidete di chiudere, nella scheda **Saldi** tocca **Converti saldo in euro / Chiudi in euro**: scegli data e tasso (proposto da BCE/currency-api, modificabile), vedi l'anteprima dei rimborsi in euro e confermi. Saldi, spese e rimborsi vengono ribasati in euro, il gruppo passa in euro e la conversione resta registrata nello storico con data e tasso. Gli importi originali delle spese non si perdono. Possibili differenze di 1 centesimo per arrotondamento.
 - Con spese già inserite la valuta del gruppo non si cambia dall'impostazione: si usa la conversione del saldo, oppure si crea un nuovo gruppo nella valuta voluta.
 - **Aggiornamento database**: per la divisione "tutto a carico di" riconosciuta su tutti i telefoni, valuta del gruppo e conversione nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (rieseguibile, senza perdere dati). Finché non lo fai: le spese in euro continuano a salvarsi, una spesa "tutto a carico di" si salva con i saldi corretti ma potrebbe apparire come spesa divisa in parti uguali sugli altri telefoni, e valuta del gruppo/conversione danno un avviso chiaro senza modificare nulla.

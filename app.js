@@ -792,7 +792,7 @@ function groupHtml(g) {
   }
   const curCard = `<div class="card"><h2>Valuta del gruppo</h2>
   <p class="small">I conti di questo gruppo sono in <b>${baseCurrency(g)}</b>${baseCurrency(g)!=="EUR" ? ": saldi e rimborsi restano in questa valuta finché non convertite il saldo in euro dalla scheda Saldi." : "."}
-  ${g.expenses.length||g.payments.length ? " Con spese già inserite la valuta si cambia solo con la conversione del saldo." : " Puoi cambiarla ora, prima di inserire spese: utile in vacanza, es. conti in dollari."}</p>
+  ${g.expenses.length||g.payments.length ? " Con spese già inserite la valuta si cambia solo con la conversione del saldo." : " Puoi cambiarla ora, prima di inserire spese: utile in vacanza: qualsiasi valuta straniera supportata resta la valuta di spese e saldi finché non converti il saldo in euro."}</p>
   <label>Valuta dei conti</label><select id="groupCurrency">
   ${CURRENCIES.map(c=>`<option value="${c[0]}" ${baseCurrency(g)===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
   <div class="actions"><button onclick="setGroupCurrency()">Salva valuta del gruppo</button>
@@ -819,7 +819,7 @@ function groupForm() {
   <textarea id="gfMembers" placeholder="Tommaso&#10;Maria&#10;Luca"></textarea>
   <label>Valuta dei conti</label><select id="gfCurrency">
   ${CURRENCIES.map(c=>`<option value="${c[0]}">${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
-  <p class="muted">Euro per i conti normali. In vacanza puoi tenere tutto in dollari (o altra valuta) e convertire il saldo in euro solo alla fine.</p>
+  <p class="muted">Euro per i conti normali. In vacanza puoi tenere tutto in qualsiasi valuta straniera supportata (dollari, franchi, sterline…) e convertire il saldo in euro solo alla fine.</p>
   ${CLOUD ? `<p class="muted">Il gruppo nascerà condiviso: riceverai un codice invito da dare agli altri telefoni.</p>` : `<p class="muted">Modalità locale: il gruppo resterà solo su questo telefono.</p>`}
   <div class="actions"><button onclick="closeModal()">Annulla</button>
   <button class="primary" id="gfCreate" onclick="createGroup()">Crea gruppo</button></div>`);
