@@ -110,7 +110,7 @@ function cloudGroupFromServer(g) {
     expenses: (g.expenses || []).map(e => ({
       id: e.id, desc: e.description, amountCents: e.amount_cents, payerId: e.payer_id,
       date: String(e.expense_date).slice(0, 10), splitType: e.split_type,
-      shares: e.shares || {}, receiptPath: e.receipt_path || null, kind: e.kind || "expense", currency: e.currency || "EUR", originalAmountCents: e.original_amount_cents ?? e.amount_cents, exchangeRate: e.exchange_rate != null ? Number(e.exchange_rate) : 1, createdAt: Date.parse(e.created_at) || 0
+      shares: e.shares || {}, receiptPath: e.receipt_path || null, currency: e.currency || "EUR", originalAmountCents: e.original_amount_cents ?? e.amount_cents, exchangeRate: e.exchange_rate != null ? Number(e.exchange_rate) : 1, createdAt: Date.parse(e.created_at) || 0
     })),
     payments: (g.payments || []).map(p => ({
       id: p.id, fromId: p.from_id, toId: p.to_id, amountCents: p.amount_cents, currency: p.currency || g.base_currency || "EUR",
@@ -536,7 +536,7 @@ async function readReceiptOcr(file, token) {
   }
 }
 if (typeof module !== "undefined" && module.exports)
-  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult, convertToEurCents, CURRENCIES, balances, settlements, equalShares, loanShares, scaleShares, rebaseGroupToEur, baseCurrency };
+  module.exports = { parseReceiptText, scoreOcrResult, chooseBestOcrResult, convertToEurCents, CURRENCIES, balances, settlements, equalShares, assignedShares, scaleShares, rebaseGroupToEur, baseCurrency };
 async function onReceiptFile(input) {
   const file = input.files && input.files[0];
   input.value = "";
@@ -628,9 +628,10 @@ function equalShares(amount, ids) {
   ids.forEach(id => { s[id] = base + (rest > 0 ? 1 : 0); if (rest > 0) rest--; });
   return s;
 }
-// Prestito: chi presta anticipa tutto, la divisione è tra chi riceve
-// (chi presta è fuori, salvo che venga selezionato esplicitamente).
-function loanShares(amount, recipientIds){ return equalShares(amount, recipientIds); }
+// "Tutto a carico di": l'intera spesa è a carico delle persone
+// selezionate, ripartita in parti uguali solo tra loro. Chi ha pagato
+// è fuori, salvo che venga selezionato esplicitamente.
+function assignedShares(amount, ids){ return equalShares(amount, ids); }
 function scaleShares(shares, newTotal){
   const ids=Object.keys(shares||{}); if(!ids.length) return {};
   const oldTotal=ids.reduce((a,id)=>a+(shares[id]||0),0);
@@ -730,10 +731,10 @@ function expensesHtml(g) {
   const list = [...g.expenses].sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
   return h + `<div class="card">` + list.map(e => {
     const parts = Object.keys(e.shares || {}).map(id => memberName(g, id)).join(", ");
-    const loan=e.kind==="loan";
-    return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${loan?"🤝 Prestito: ":""}${esc(e.desc)}</b>
-    <div class="muted">${fmtDate(e.date)} · ${loan?"prestato da":"pagato da"} ${esc(memberName(g, e.payerId))}</div>
-    <div class="small">${loan?"Prestito di "+esc(memberName(g,e.payerId))+" a ":"Divisa tra: "}${esc(parts)}</div></div>
+    const assigned=e.splitType==="assigned";
+    return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${esc(e.desc)}</b>
+    <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
+    <div class="small">${assigned?"Tutto a carico di: ":"Divisa tra: "}${esc(parts)}</div></div>
     <div class="money">${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? `<div class="muted">${fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)} · tasso ${Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})}</div>` : ""}</div></div>
     <div class="actions"><button onclick="expenseForm('${e.id}')">Modifica</button>
     <button class="warn" onclick="deleteExpense('${e.id}')">Elimina</button></div></div>`;
@@ -766,11 +767,10 @@ function balancesHtml(g) {
 }
 function historyHtml(g) {
   const ev = [];
-  g.expenses.forEach(e => { const loan=e.kind==="loan";
+  g.expenses.forEach(e => { const assigned=e.splitType==="assigned";
     const parts=Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ");
-    ev.push({ date: e.date, createdAt: e.createdAt, html: loan
-      ? `<b>Prestito:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+")" : ""}. Prestito di ${esc(memberName(g,e.payerId))} a ${esc(parts)}`
-      : `<b>Spesa:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }); });
+    ev.push({ date: e.date, createdAt: e.createdAt, html:
+      `<b>Spesa:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}${assigned ? ", tutto a carico di "+esc(parts) : ""}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }); });
   g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${fmtMoney(p.amountCents, p.currency||baseCurrency(g))}${p.note ? " · " + esc(p.note) : ""}` }));
   (g.conversions||[]).forEach(c => ev.push({ date: c.date, createdAt: 0, html: `<b>Conversione in euro:</b> saldo convertito da ${esc(c.fromCurrency)} a EUR, tasso 1 ${esc(c.fromCurrency)} = ${Number(c.rate).toLocaleString("it-IT",{maximumFractionDigits:6})} €. Da qui i conti sono in euro.` }));
   ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
@@ -931,13 +931,9 @@ function expenseForm(id) {
   const e = id ? g.expenses.find(x => x.id === id) : null;
   const participants = e ? Object.keys(e.shares || {}) : g.members.map(m => m.id);
   const custom = e && e.splitType === "custom";
-  const kind = e && e.kind === "loan" ? "loan" : "expense";
+  const assigned = e && e.splitType === "assigned";
   const base = baseCurrency(g);
-  openModal(`<h2>${e ? "Modifica" : "Nuova"} ${kind==="loan"?"prestito":"spesa"}</h2>
-  <label>Tipo</label><select id="efKind" onchange="onKindChange()">
-    <option value="expense" ${kind==="expense"?"selected":""}>Spesa condivisa</option>
-    <option value="loan" ${kind==="loan"?"selected":""}>Prestito a una o più persone</option></select>
-  <p class="muted" id="efKindInfo">${kind==="loan"?"Chi presta anticipa tutto: l'importo viene ripartito tra chi riceve, chi presta non partecipa alla divisione (salvo selezionarlo).":""}</p>
+  openModal(`<h2>${e ? "Modifica spesa" : "Nuova spesa"}</h2>
   <label>Descrizione</label><input id="efDesc" placeholder="Es. Cena, benzina, hotel" value="${e ? esc(e.desc) : ""}">
   <label>Importo</label><input id="efAmount" inputmode="decimal" placeholder="Es. 42,50" oninput="updateConversion()" value="${e ? ((e.originalAmountCents ?? e.amountCents) / 100).toFixed(2).replace(".", ",") : ""}">
   <label>Valuta</label><select id="efCurrency" onchange="onCurrencyChange()">
@@ -949,18 +945,18 @@ function expenseForm(id) {
     <div class="actions"><button type="button" onclick="refreshRate()">Aggiorna tasso alla data della spesa</button></div>
   </div>
   <p class="muted" id="efConverted"></p>
-  <label id="efPayerLabel">${kind==="loan"?"Chi presta":"Chi ha pagato"}</label><select id="efPayer" onchange="onPayerChange()">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+  <label>Chi ha pagato</label><select id="efPayer" onchange="onPayerChange()">${g.members.map(m => `<option value="${m.id}" ${e && e.payerId === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
   <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}" onchange="onCurrencyChange()">
-  <div id="efSplitBox" style="display:${kind==="loan"?"none":"block"}">
   <label>Divisione</label><select id="efSplit" onchange="toggleCustom()">
-    <option value="equal" ${!custom ? "selected" : ""}>In parti uguali</option>
-    <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select></div>
-  <label id="efPartLabel">${kind==="loan"?"A chi presta (chi riceve)":"Partecipanti"}</label>
+    <option value="equal" ${!custom && !assigned ? "selected" : ""}>In parti uguali</option>
+    <option value="assigned" ${assigned ? "selected" : ""}>Tutto a carico di</option>
+    <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select>
+  <label id="efPartLabel">${assigned?"Tutto a carico di":"Partecipanti"}</label>
   ${g.members.map(m => `<div class="check"><input type="checkbox" class="efPart" value="${m.id}" ${participants.includes(m.id) ? "checked" : ""}>
     <span class="grow">${esc(m.name)}</span>
     <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="${(CUR[base]||{}).sym||base} quota" style="display:${custom ? "block" : "none"}"
       value="${custom && e.shares[m.id] !== undefined ? (e.shares[m.id] / 100).toFixed(2).replace(".", ",") : ""}"></div>`).join("")}
-  <p class="muted" id="efSplitInfo">${kind==="loan"?"Il prestito viene ripartito in parti uguali tra le persone selezionate.":"Con le quote personalizzate, la somma delle quote deve essere uguale all'importo."}</p>
+  <p class="muted" id="efSplitInfo">${assigned?"L'intera spesa è a carico delle persone selezionate, in parti uguali tra loro. Chi ha pagato è escluso, salvo selezionarlo.":"Con le quote personalizzate, la somma delle quote deve essere uguale all'importo."}</p>
   <label>Scontrino (facoltativo)</label>
   <div id="efReceiptBox"></div>
   <input type="file" id="efReceiptCamera" accept="image/*" capture="environment" style="display:none" onchange="onReceiptFile(this)">
@@ -980,28 +976,21 @@ function expenseForm(id) {
   <button class="primary" id="efSave" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi"}</button></div>`);
   updateReceiptPreview(); updateConversion();
 }
-function efKind(){ const el=document.getElementById("efKind"); return el?el.value:"expense"; }
-function onKindChange(){
-  const loan=efKind()==="loan", g=group();
-  document.getElementById("efKindInfo").textContent = loan
-    ? "Chi presta anticipa tutto: l'importo viene ripartito tra chi riceve, chi presta non partecipa alla divisione (salvo selezionarlo)." : "";
-  document.getElementById("efPayerLabel").textContent = loan ? "Chi presta" : "Chi ha pagato";
-  document.getElementById("efPartLabel").textContent = loan ? "A chi presta (chi riceve)" : "Partecipanti";
-  document.getElementById("efSplitBox").style.display = loan ? "none" : "block";
-  document.getElementById("efSplitInfo").textContent = loan
-    ? "Il prestito viene ripartito in parti uguali tra le persone selezionate."
-    : "Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.";
-  if (loan && !editingExpense) onPayerChange(true);
-  if (!loan && !editingExpense) document.querySelectorAll(".efPart").forEach(x=>x.checked=true);
-}
+function efSplit(){ const el=document.getElementById("efSplit"); return el?el.value:"equal"; }
 function onPayerChange(force){
-  if (efKind()!=="loan" || (editingExpense && !force)) return;
+  if (efSplit()!=="assigned" || (editingExpense && !force)) return;
   const payer=document.getElementById("efPayer").value;
   document.querySelectorAll(".efPart").forEach(x=>x.checked = x.value!==payer);
 }
 function toggleCustom() {
-  const custom = document.getElementById("efSplit").value === "custom";
+  const mode = efSplit(), custom = mode === "custom", assigned = mode === "assigned";
   document.querySelectorAll(".efQuote").forEach(x => x.style.display = custom ? "block" : "none");
+  document.getElementById("efPartLabel").textContent = assigned ? "Tutto a carico di" : "Partecipanti";
+  document.getElementById("efSplitInfo").textContent = assigned
+    ? "L'intera spesa è a carico delle persone selezionate, in parti uguali tra loro. Chi ha pagato è escluso, salvo selezionarlo."
+    : "Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.";
+  if (assigned && !editingExpense) onPayerChange(true);
+  if (!assigned && !editingExpense) document.querySelectorAll(".efPart").forEach(x=>x.checked=true);
 }
 function efCurrency(){ const el=document.getElementById("efCurrency"); return el?el.value:"EUR"; }
 function efRate(){ const el=document.getElementById("efRate"); const v=el?parseFloat(String(el.value).replace(",",".")):NaN; return isFinite(v)&&v>0?v:NaN; }
@@ -1038,7 +1027,6 @@ function onCurrencyChange(){
 async function saveExpense() {
   const g = group();
   const desc = document.getElementById("efDesc").value.trim();
-  const kind = efKind();
   const base = baseCurrency(g);
   const originalAmount = parseMoney(document.getElementById("efAmount").value);
   const currency = efCurrency();
@@ -1047,15 +1035,15 @@ async function saveExpense() {
     ? convertToEurCents(originalAmount, exchangeRate) : NaN;
   const payerId = document.getElementById("efPayer").value;
   const date = document.getElementById("efDate").value || today();
-  const splitType = kind==="loan" ? "equal" : document.getElementById("efSplit").value;
+  const splitType = efSplit();
   const ids = [...document.querySelectorAll(".efPart:checked")].map(x => x.value);
   if (!desc) return toast("Scrivi la descrizione");
   if (!isFinite(originalAmount) || originalAmount <= 0) return toast("Importo non valido");
   if (currency!==base && !isFinite(exchangeRate)) return toast("Inserisci il tasso di cambio in "+base+" (o tocca Aggiorna tasso)");
   if (!isFinite(amount) || amount <= 0) return toast("Importo convertito non valido");
-  if (!ids.length) return toast(kind==="loan" ? "Scegli almeno una persona a cui prestare" : "Scegli almeno un partecipante");
+  if (!ids.length) return toast(splitType==="assigned" ? "Scegli almeno una persona a cui caricare la spesa" : "Scegli almeno un partecipante");
   let shares;
-  if (kind === "loan") shares = loanShares(amount, ids);
+  if (splitType === "assigned") shares = assignedShares(amount, ids);
   else if (splitType === "equal") shares = equalShares(amount, ids);
   else {
     shares = {}; let sum = 0;
@@ -1078,31 +1066,32 @@ async function saveExpense() {
       if (receiptPath) deleteReceiptFile(receiptPath);
       receiptPath = null;
     }
-    const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, kind, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
+    const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
     let data;
     try { data = await rpc("cic_upsert_expense", { p_code: g.inviteCode, p_expense: payload }); }
     catch (err) {
-      // Database non ancora aggiornato (colonne valuta/prestito):
-      if (/kind|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message) && currency===base) {
-        const { kind:_k, currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
+      // Database non ancora aggiornato (colonne valuta / divisione "a carico di"):
+      if (/split_type|check|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message) && currency===base) {
+        const { currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
+        legacy.split_type = "equal"; // quote già corrette: saldi giusti ovunque
         data = await cloudOp("cic_upsert_expense", { p_code: g.inviteCode, p_expense: legacy },
-          (kind==="loan" ? "Prestito salvato (saldi corretti; riesegui supabase-setup.sql per vederlo come prestito su tutti i telefoni)" : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
-      } else if (/kind|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
+          (splitType==="assigned" ? "Spesa salvata tutto a carico dei selezionati (saldi corretti; riesegui supabase-setup.sql per la dicitura su tutti i telefoni)" : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
+      } else if (/split_type|check|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
         return toast("Per salvare spese in valuta diversa dai conti devi prima rieseguire supabase-setup.sql aggiornato su Supabase. La spesa NON è stata salvata.");
       } else return toast("Non salvato online: " + err.message);
       if (data === undefined) return;
       await refreshCloudGroup(g.inviteCode).catch(() => {});
       closeModal(); view.tab = "spese"; render(); return;
     }
-    toast((kind==="loan" ? (editingExpense ? "Prestito modificato" : "Prestito aggiunto") : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
+    toast((editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
     await refreshCloudGroup(g.inviteCode).catch(() => {});
   } else {
     const receipt = pendingReceipt ? pendingReceipt.dataUrl
       : (receiptRemoved ? null : (existing ? (existing.receipt || null) : null));
     if (editingExpense) {
-      Object.assign(existing, { desc, kind, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt });
+      Object.assign(existing, { desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt });
     } else {
-      g.expenses.push({ id: expenseId, desc, kind, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
+      g.expenses.push({ id: expenseId, desc, amountCents: amount, currency, originalAmountCents: originalAmount, exchangeRate, payerId, date, splitType, shares, receipt, createdAt: Date.now() });
     }
     if (!save()) {
       // Memoria del telefono piena (di solito per gli scontrini): salva la spesa senza foto.
@@ -1110,13 +1099,13 @@ async function saveExpense() {
       if (saved) saved.receipt = null;
       if (save()) toast("Spesa salvata, ma scontrino NON salvato: memoria del telefono piena. Elimina qualche scontrino vecchio.");
       else toast("Salvataggio non riuscito: memoria del telefono piena.");
-    } else toast(kind==="loan" ? (editingExpense ? "Prestito modificato" : "Prestito aggiunto") : (editingExpense ? "Spesa modificata" : "Spesa aggiunta"));
+    } else toast(editingExpense ? "Spesa modificata" : "Spesa aggiunta");
   }
   closeModal(); view.tab = "spese"; render();
 }
 async function deleteExpense(id) {
   const g = group(), e = g.expenses.find(x => x.id === id);
-  if (!confirm("Eliminare " + (e.kind==="loan"?"il prestito":"la spesa") + " “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
+  if (!confirm("Eliminare la spesa “" + e.desc + "”" + (g.cloud ? " per tutti i telefoni" : "") + "?")) return;
   if (g.cloud) {
     if (e.receiptPath) deleteReceiptFile(e.receiptPath);
     const data = await cloudOp("cic_delete_expense", { p_code: g.inviteCode, p_expense_id: id }, "Spesa eliminata");
@@ -1249,11 +1238,10 @@ function summaryText(g) {
   });
   t += "\nRimborsi per pareggiare:\n";
   t += s.length ? s.map(x => "• " + memberName(g, x.fromId) + " → " + memberName(g, x.toId) + ": " + money(x.amountCents,g)).join("\n") : "• Tutti in pari";
-  t += "\n\nSpese e prestiti:\n";
+  t += "\n\nSpese:\n";
   t += g.expenses.length ? [...g.expenses].sort((a, b2) => (a.date || "").localeCompare(b2.date || ""))
-    .map(e => e.kind==="loan"
-      ? "• " + fmtDate(e.date) + " Prestito " + e.desc + ": " + money(e.amountCents,g) + ", prestito di " + memberName(g, e.payerId) + " a " + Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ")
-      : "• " + fmtDate(e.date) + " " + e.desc + ": " + money(e.amountCents,g) + " pagati da " + memberName(g, e.payerId)).join("\n") : "• Nessuna spesa";
+    .map(e => "• " + fmtDate(e.date) + " " + e.desc + ": " + money(e.amountCents,g) + " pagati da " + memberName(g, e.payerId)
+      + (e.splitType==="assigned" ? ", tutto a carico di " + Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ") : "")).join("\n") : "• Nessuna spesa";
   if (g.cloud) t += "\n\nCodice invito gruppo: " + g.inviteCode;
   return t;
 }

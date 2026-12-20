@@ -38,7 +38,7 @@ create table if not exists public.cic_expenses (
   amount_cents integer not null check (amount_cents > 0),
   payer_id uuid not null references public.cic_members(id),
   expense_date date not null,
-  split_type text not null default 'equal' check (split_type in ('equal','custom')),
+  split_type text not null default 'equal' check (split_type in ('equal','custom','assigned')),
   shares jsonb not null default '{}'::jsonb,
   receipt_path text,
   created_at timestamptz not null default now(),
@@ -53,14 +53,16 @@ alter table public.cic_expenses add column if not exists original_amount_cents b
 alter table public.cic_expenses add column if not exists exchange_rate numeric;
 update public.cic_expenses set original_amount_cents = amount_cents, exchange_rate = 1
  where original_amount_cents is null;
--- Prestiti e valuta del gruppo:
+-- Divisione "tutto a carico di" e valuta del gruppo:
 -- amount_cents/shares sono sempre nella VALUTA DEL GRUPPO (base_currency).
 -- Nei gruppi in euro coincide con l'euro, come prima. In un gruppo in
 -- dollari i saldi restano in dollari finché non si converte in euro.
 alter table public.cic_groups add column if not exists base_currency text not null default 'EUR';
 alter table public.cic_groups add column if not exists conversions jsonb not null default '[]'::jsonb;
-alter table public.cic_expenses add column if not exists kind text not null default 'expense'
-  check (kind in ('expense','loan'));
+-- split_type: equal | custom | assigned ("tutto a carico di" i selezionati)
+alter table public.cic_expenses drop constraint if exists cic_expenses_split_type_check;
+alter table public.cic_expenses add constraint cic_expenses_split_type_check
+  check (split_type in ('equal','custom','assigned'));
 
 create table if not exists public.cic_payments (
   id uuid primary key,
@@ -122,7 +124,7 @@ as $$
                'id', e.id, 'description', e.description,
                'amount_cents', e.amount_cents, 'payer_id', e.payer_id,
                'expense_date', e.expense_date, 'split_type', e.split_type,
-               'shares', e.shares, 'receipt_path', e.receipt_path, 'kind', coalesce(e.kind,'expense'), 'currency', coalesce(e.currency,'EUR'), 'original_amount_cents', coalesce(e.original_amount_cents, e.amount_cents), 'exchange_rate', coalesce(e.exchange_rate,1), 'created_at', e.created_at)
+               'shares', e.shares, 'receipt_path', e.receipt_path, 'currency', coalesce(e.currency,'EUR'), 'original_amount_cents', coalesce(e.original_amount_cents, e.amount_cents), 'exchange_rate', coalesce(e.exchange_rate,1), 'created_at', e.created_at)
              order by e.created_at)
       from public.cic_expenses e where e.group_id = g.id), '[]'::jsonb),
     'payments', coalesce((
@@ -258,7 +260,7 @@ begin
     end if;
   end loop;
   insert into public.cic_expenses
-    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path, kind, currency, original_amount_cents, exchange_rate)
+    (id, group_id, description, amount_cents, payer_id, expense_date, split_type, shares, receipt_path, currency, original_amount_cents, exchange_rate)
   values (
     (p_expense->>'id')::uuid,
     v_group_id,
@@ -269,7 +271,6 @@ begin
     coalesce(p_expense->>'split_type', 'equal'),
     coalesce(p_expense->'shares', '{}'::jsonb),
     nullif(p_expense->>'receipt_path', ''),
-    case when p_expense->>'kind' = 'loan' then 'loan' else 'expense' end,
     coalesce(nullif(p_expense->>'currency',''), 'EUR'),
     coalesce((p_expense->>'original_amount_cents')::bigint, (p_expense->>'amount_cents')::bigint),
     coalesce((p_expense->>'exchange_rate')::numeric, 1)
@@ -282,7 +283,6 @@ begin
     split_type   = excluded.split_type,
     shares       = excluded.shares,
     receipt_path = excluded.receipt_path,
-    kind = excluded.kind,
     currency = excluded.currency,
     original_amount_cents = excluded.original_amount_cents,
     exchange_rate = excluded.exchange_rate,
