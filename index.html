@@ -7,8 +7,8 @@
 <meta name="description" content="Spese di gruppo condivise tra Android e iPhone, gratuite e senza account.">
 <meta name="theme-color" content="#176b4d">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
-<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="logo.svg">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -18,7 +18,7 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:16px}
 header{background:var(--green);color:#fff;padding:calc(18px + env(safe-area-inset-top)) 16px 14px;position:sticky;top:0;z-index:5;box-shadow:0 2px 10px rgba(0,0,0,.15)}
-header h1{margin:0;font-size:23px}header p{margin:3px 0 0;opacity:.88;font-size:13px}
+header h1{margin:0;font-size:23px}.brand{display:flex;align-items:center;gap:12px}.brand img{width:52px;height:52px;border-radius:14px;flex:none;box-shadow:0 2px 8px rgba(0,0,0,.25)}header p{margin:3px 0 0;opacity:.88;font-size:13px}
 main{padding:14px 14px 96px;max-width:760px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin:0 0 12px;box-shadow:0 1px 4px rgba(0,0,0,.05)}
 .group{cursor:pointer}.group:active{background:#eef6f1}
@@ -61,7 +61,7 @@ textarea{min-height:74px}
 </style>
 </head>
 <body>
-<header><h1 id="title">Conti in Comune</h1><p id="subtitle">Spese di gruppo, senza account e senza costi</p></header>
+<header><div class="brand"><img src="logo.svg" alt="Logo Conti in Comune"><div><h1 id="title">Conti in Comune</h1><p id="subtitle">Spese di gruppo, senza account e senza costi</p></div></div></header>
 <main id="app"></main>
 <button class="fab" id="fab">+ Gruppo</button>
 <div class="modal" id="modal"><div class="sheet" id="sheet"></div></div>

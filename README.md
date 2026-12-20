@@ -192,10 +192,10 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 - **Aggiornamento database**: per salvare spese in valuta estera nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (aggiunge le colonne valuta senza perdere dati). Finché non lo fai, le spese in euro continuano a salvarsi e quelle in valuta estera danno un avviso chiaro senza essere salvate.
 - Limiti: i tassi gratuiti sono indicativi (BCE, giorni lavorativi; nei weekend/festivi vale l'ultimo disponibile) e possono differire dal cambio di carta/banca. L'OCR su scontrini sbiaditi o foto mosse può sbagliare importo o valuta.
 
-## Tutto a carico di
+## Addebita a
 
-- Nel modulo spesa, in Divisione scegli **Tutto a carico di** e seleziona una o più persone: l'intera spesa è a carico loro, ripartita in parti uguali solo tra i selezionati. Esempio: Tommaso paga, ma è tutto a carico di Massimo; oppure in parti uguali solo tra Massimo e un altro.
-- Chi ha pagato è escluso dalla divisione, salvo selezionarlo esplicitamente. Nello storico leggi "tutto a carico di …" e i saldi si aggiornano di conseguenza.
+- Nel modulo spesa, in Divisione scegli **Addebita a** e seleziona una o più persone: l'intera spesa è a carico loro, ripartita in parti uguali solo tra i selezionati. Esempio: Tommaso paga, ma si addebita a Massimo; oppure in parti uguali solo tra Massimo e un altro.
+- Chi ha pagato è escluso dalla divisione, salvo selezionarlo esplicitamente. Nello storico leggi "addebita a …" e i saldi si aggiornano di conseguenza.
 
 ## Conti in valuta straniera (qualsiasi valuta supportata)
 
@@ -203,4 +203,4 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 - Una spesa in valuta diversa dai conti (es. euro in un gruppo in franchi) viene convertita nei conti con il tasso proposto e modificabile, come già avveniva al contrario nei gruppi in euro.
 - Quando decidete di chiudere, nella scheda **Saldi** tocca **Converti saldo in euro / Chiudi in euro**: scegli data e tasso (proposto da BCE/currency-api, modificabile), vedi l'anteprima dei rimborsi in euro e confermi. Saldi, spese e rimborsi vengono ribasati in euro, il gruppo passa in euro e la conversione resta registrata nello storico con data e tasso. Gli importi originali delle spese non si perdono. Possibili differenze di 1 centesimo per arrotondamento.
 - Con spese già inserite la valuta del gruppo non si cambia dall'impostazione: si usa la conversione del saldo, oppure si crea un nuovo gruppo nella valuta voluta.
-- **Aggiornamento database**: per la divisione "tutto a carico di" riconosciuta su tutti i telefoni, valuta del gruppo e conversione nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (rieseguibile, senza perdere dati). Finché non lo fai: le spese in euro continuano a salvarsi, una spesa "tutto a carico di" si salva con i saldi corretti ma potrebbe apparire come spesa divisa in parti uguali sugli altri telefoni, e valuta del gruppo/conversione danno un avviso chiaro senza modificare nulla.
+- **Aggiornamento database**: per la divisione "Addebita a" riconosciuta su tutti i telefoni, valuta del gruppo e conversione nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (rieseguibile, senza perdere dati). Finché non lo fai: le spese in euro continuano a salvarsi, una spesa "Addebita a" si salva con i saldi corretti ma potrebbe apparire come spesa divisa in parti uguali sugli altri telefoni, e valuta del gruppo/conversione danno un avviso chiaro senza modificare nulla.

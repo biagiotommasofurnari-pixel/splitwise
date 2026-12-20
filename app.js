@@ -628,7 +628,7 @@ function equalShares(amount, ids) {
   ids.forEach(id => { s[id] = base + (rest > 0 ? 1 : 0); if (rest > 0) rest--; });
   return s;
 }
-// "Tutto a carico di": l'intera spesa è a carico delle persone
+// "Addebita a": l'intera spesa è a carico delle persone
 // selezionate, ripartita in parti uguali solo tra loro. Chi ha pagato
 // è fuori, salvo che venga selezionato esplicitamente.
 function assignedShares(amount, ids){ return equalShares(amount, ids); }
@@ -734,7 +734,7 @@ function expensesHtml(g) {
     const assigned=e.splitType==="assigned";
     return `<div class="item"><div class="row">${receiptThumb(e)}<div class="grow"><b>${esc(e.desc)}</b>
     <div class="muted">${fmtDate(e.date)} · pagato da ${esc(memberName(g, e.payerId))}</div>
-    <div class="small">${assigned?"Tutto a carico di: ":"Divisa tra: "}${esc(parts)}</div></div>
+    <div class="small">${assigned?"Addebita a: ":"Divisa tra: "}${esc(parts)}</div></div>
     <div class="money">${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? `<div class="muted">${fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)} · tasso ${Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})}</div>` : ""}</div></div>
     <div class="actions"><button onclick="expenseForm('${e.id}')">Modifica</button>
     <button class="warn" onclick="deleteExpense('${e.id}')">Elimina</button></div></div>`;
@@ -770,7 +770,7 @@ function historyHtml(g) {
   g.expenses.forEach(e => { const assigned=e.splitType==="assigned";
     const parts=Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ");
     ev.push({ date: e.date, createdAt: e.createdAt, html:
-      `<b>Spesa:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}${assigned ? ", tutto a carico di "+esc(parts) : ""}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }); });
+      `<b>Spesa:</b> ${esc(e.desc)} — ${money(e.amountCents,g)}${e.currency && e.currency!==baseCurrency(g) ? " ("+fmtMoney(e.originalAmountCents ?? e.amountCents, e.currency)+" × "+Number(e.exchangeRate||1).toLocaleString("it-IT",{maximumFractionDigits:6})+")" : ""} pagati da ${esc(memberName(g, e.payerId))}${assigned ? ", addebita a "+esc(parts) : ""}` + (receiptUrl(e) ? ` <button class="ghost" onclick="showReceipt('${e.id}')">🧾 Scontrino</button>` : "") }); });
   g.payments.forEach(p => ev.push({ date: p.date, createdAt: p.createdAt, id: p.id, html: `<b>Rimborso:</b> ${esc(memberName(g, p.fromId))} → ${esc(memberName(g, p.toId))} — ${fmtMoney(p.amountCents, p.currency||baseCurrency(g))}${p.note ? " · " + esc(p.note) : ""}` }));
   (g.conversions||[]).forEach(c => ev.push({ date: c.date, createdAt: 0, html: `<b>Conversione in euro:</b> saldo convertito da ${esc(c.fromCurrency)} a EUR, tasso 1 ${esc(c.fromCurrency)} = ${Number(c.rate).toLocaleString("it-IT",{maximumFractionDigits:6})} €. Da qui i conti sono in euro.` }));
   ev.sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.createdAt - a.createdAt);
@@ -949,9 +949,9 @@ function expenseForm(id) {
   <label>Data</label><input id="efDate" type="date" value="${e ? e.date : today()}" onchange="onCurrencyChange()">
   <label>Divisione</label><select id="efSplit" onchange="toggleCustom()">
     <option value="equal" ${!custom && !assigned ? "selected" : ""}>In parti uguali</option>
-    <option value="assigned" ${assigned ? "selected" : ""}>Tutto a carico di</option>
+    <option value="assigned" ${assigned ? "selected" : ""}>Addebita a</option>
     <option value="custom" ${custom ? "selected" : ""}>Quote personalizzate</option></select>
-  <label id="efPartLabel">${assigned?"Tutto a carico di":"Partecipanti"}</label>
+  <label id="efPartLabel">${assigned?"Addebita a":"Partecipanti"}</label>
   ${g.members.map(m => `<div class="check"><input type="checkbox" class="efPart" value="${m.id}" ${participants.includes(m.id) ? "checked" : ""}>
     <span class="grow">${esc(m.name)}</span>
     <input class="amt efQuote" data-id="${m.id}" inputmode="decimal" placeholder="${(CUR[base]||{}).sym||base} quota" style="display:${custom ? "block" : "none"}"
@@ -985,7 +985,7 @@ function onPayerChange(force){
 function toggleCustom() {
   const mode = efSplit(), custom = mode === "custom", assigned = mode === "assigned";
   document.querySelectorAll(".efQuote").forEach(x => x.style.display = custom ? "block" : "none");
-  document.getElementById("efPartLabel").textContent = assigned ? "Tutto a carico di" : "Partecipanti";
+  document.getElementById("efPartLabel").textContent = assigned ? "Addebita a" : "Partecipanti";
   document.getElementById("efSplitInfo").textContent = assigned
     ? "L'intera spesa è a carico delle persone selezionate, in parti uguali tra loro. Chi ha pagato è escluso, salvo selezionarlo."
     : "Con le quote personalizzate, la somma delle quote deve essere uguale all'importo.";
@@ -1075,7 +1075,7 @@ async function saveExpense() {
         const { currency:_c, original_amount_cents:_o, exchange_rate:_r, ...legacy } = payload;
         legacy.split_type = "equal"; // quote già corrette: saldi giusti ovunque
         data = await cloudOp("cic_upsert_expense", { p_code: g.inviteCode, p_expense: legacy },
-          (splitType==="assigned" ? "Spesa salvata tutto a carico dei selezionati (saldi corretti; riesegui supabase-setup.sql per la dicitura su tutti i telefoni)" : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
+          (splitType==="assigned" ? "Spesa salvata: addebita ai selezionati (saldi corretti; riesegui supabase-setup.sql per la dicitura su tutti i telefoni)" : (editingExpense ? "Spesa modificata" : "Spesa aggiunta")) + receiptWarning);
       } else if (/split_type|check|currency|original_amount|exchange_rate|column|schema cache/i.test(err.message)) {
         return toast("Per salvare spese in valuta diversa dai conti devi prima rieseguire supabase-setup.sql aggiornato su Supabase. La spesa NON è stata salvata.");
       } else return toast("Non salvato online: " + err.message);
@@ -1241,7 +1241,7 @@ function summaryText(g) {
   t += "\n\nSpese:\n";
   t += g.expenses.length ? [...g.expenses].sort((a, b2) => (a.date || "").localeCompare(b2.date || ""))
     .map(e => "• " + fmtDate(e.date) + " " + e.desc + ": " + money(e.amountCents,g) + " pagati da " + memberName(g, e.payerId)
-      + (e.splitType==="assigned" ? ", tutto a carico di " + Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ") : "")).join("\n") : "• Nessuna spesa";
+      + (e.splitType==="assigned" ? ", addebita a " + Object.keys(e.shares||{}).map(id=>memberName(g,id)).join(", ") : "")).join("\n") : "• Nessuna spesa";
   if (g.cloud) t += "\n\nCodice invito gruppo: " + g.inviteCode;
   return t;
 }

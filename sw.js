@@ -1,9 +1,9 @@
 // Service worker leggero: cache dell'app shell per apertura rapida/offline.
 // I dati dei gruppi NON stanno qui: arrivano da Supabase (o dal localStorage
 // in modalità locale). Le chiamate a Supabase non vengono mai messe in cache.
-const CACHE = "conti-in-comune-v9";
+const CACHE = "conti-in-comune-v10";
 const SHELL = ["./", "index.html", "app.js", "config.js", "manifest.webmanifest",
-               "icons/icon-192.png", "icons/icon-512.png", "icons/icon-180.png"];
+               "logo.svg"];
 
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
