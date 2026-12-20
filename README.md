@@ -48,6 +48,13 @@ ricarica con la versione nuova. Non si ricarica mai da sola, così una
 spesa in inserimento non si perde. Gruppi e spese stanno su Supabase,
 quindi gli aggiornamenti non fanno perdere dati.
 
+Quando l'app si aggiorna o si riapre e nel frattempo altri membri hanno
+aggiunto spese o rimborsi, compare un avviso **«2 nuove spese»** con
+pulsante **Vedi** per il dettaglio (chi, descrizione, importo) e **✕** per
+chiuderlo. L'app ricorda su quel telefono cosa hai già visto, gruppo per
+gruppo, e non segnala le spese inserite da quel telefono. Non sono
+notifiche push: l'avviso compare solo aprendo o aggiornando l'app.
+
 ---
 
 ## Passo 1 — Creare il database gratuito su Supabase (una volta sola)

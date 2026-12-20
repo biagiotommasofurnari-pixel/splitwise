@@ -14,6 +14,7 @@ let pendingReceipt = null; // {blob, dataUrl} nuova foto da salvare
 let receiptRemoved = false;
 let syncing = false;
 let lastSync = null;
+let pendingNotices = []; // nuove spese/rimborsi di altri, da mostrare
 
 function uid() {
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
@@ -120,12 +121,70 @@ function cloudGroupFromServer(g) {
     createdAt: Date.parse(g.created_at) || Date.now()
   };
 }
+
+/* Avviso nuove spese: ricorda per gruppo cosa questo telefono ha già visto
+   (db.seen) e quali spese/rimborsi ha inserito lui (db.own), così all'apertura
+   o all'aggiornamento segnala solo le novità degli altri. Niente push. */
+function markOwn(id){ db.own=db.own||[]; if(!db.own.includes(id)) db.own.push(id); if(db.own.length>500) db.own=db.own.slice(-500); save(); }
+function detectNewItems(prev, fresh){
+  db.seen=db.seen||{}; const own=new Set(db.own||[]);
+  const seen=db.seen[fresh.id];
+  if(!prev || !seen){ // prima volta su questo telefono: nessuna segnalazione a raffica
+    db.seen[fresh.id]={e:fresh.expenses.map(x=>x.id), p:fresh.payments.map(x=>x.id)}; save(); return;
+  }
+  const seenE=new Set(seen.e||[]), seenP=new Set(seen.p||[]);
+  const newE=fresh.expenses.filter(x=>!seenE.has(x.id)&&!own.has(x.id));
+  const newP=fresh.payments.filter(x=>!seenP.has(x.id)&&!own.has(x.id));
+  db.seen[fresh.id]={e:[...new Set([...(seen.e||[]),...fresh.expenses.map(x=>x.id)])].slice(-1000),
+                     p:[...new Set([...(seen.p||[]),...fresh.payments.map(x=>x.id)])].slice(-1000)};
+  save();
+  if(newE.length||newP.length){
+    pendingNotices.push({groupId:fresh.id, groupName:fresh.name, baseCurrency:baseCurrency(fresh),
+      members:fresh.members, expenses:newE, payments:newP});
+    showNewNotice();
+  }
+}
+function noticeCount(){ return pendingNotices.reduce((n,x)=>n+x.expenses.length+x.payments.length,0); }
+function showNewNotice(){
+  let bar=document.getElementById("newnotice");
+  if(!pendingNotices.length){ if(bar) bar.remove(); return; }
+  if(!bar){ bar=document.createElement("div"); bar.id="newnotice"; bar.className="noticebar"; document.body.appendChild(bar); }
+  const ne=pendingNotices.reduce((n,x)=>n+x.expenses.length,0);
+  const np=pendingNotices.reduce((n,x)=>n+x.payments.length,0);
+  const parts=[];
+  if(ne) parts.push(ne===1?"1 nuova spesa":ne+" nuove spese");
+  if(np) parts.push(np===1?"1 nuovo rimborso":np+" nuovi rimborsi");
+  const groups=[...new Set(pendingNotices.map(x=>x.groupName))].join(", ");
+  bar.innerHTML=`<span>🔔 <b>${esc(parts.join(" e "))}</b> in ${esc(groups)}</span>
+    <button onclick="showNewDetails()">Vedi</button>
+    <button onclick="dismissNewNotice()" aria-label="Chiudi avviso">✕</button>`;
+}
+function dismissNewNotice(){ pendingNotices=[]; showNewNotice(); }
+function showNewDetails(){
+  const name=(n,id)=>{const m=(n.members||[]).find(x=>x.id===id); return m?m.name:"(rimosso)";};
+  let h=`<h2>Novità nei tuoi gruppi</h2>`;
+  for(const n of pendingNotices){
+    h+=`<h3>${esc(n.groupName)}</h3>`;
+    for(const e of n.expenses) h+=`<div class="item"><b>${esc(e.desc)}</b>
+      <div class="muted">${fmtDate(e.date)} · pagato da ${esc(name(n,e.payerId))}</div>
+      <div class="money">${fmtMoney(e.amountCents,n.baseCurrency)}</div></div>`;
+    for(const p of n.payments) h+=`<div class="item"><b>Rimborso</b>
+      <div class="muted">${fmtDate(p.date)} · ${esc(name(n,p.fromId))} → ${esc(name(n,p.toId))}${p.note?" · "+esc(p.note):""}</div>
+      <div class="money">${fmtMoney(p.amountCents,n.baseCurrency)}</div></div>`;
+  }
+  const first=pendingNotices[0];
+  h+=`<div class="actions"><button class="primary" onclick="dismissNewNotice();closeModal();openGroup('${first.groupId}')">Apri il gruppo</button>
+  <button onclick="dismissNewNotice();closeModal()">Chiudi</button></div>`;
+  openModal(h);
+}
 async function refreshCloudGroup(code) {
   const data = await rpc("cic_get_group", { p_code: code });
   if (!data) return null;
   const fresh = cloudGroupFromServer(data);
   const i = db.groups.findIndex(g => g.cloud && g.inviteCode === fresh.inviteCode);
+  const prev = i >= 0 ? db.groups[i] : null;
   if (i >= 0) db.groups[i] = fresh; else db.groups.push(fresh);
+  detectNewItems(prev, fresh);
   save();
   return fresh;
 }
@@ -1066,6 +1125,7 @@ async function saveExpense() {
       if (receiptPath) deleteReceiptFile(receiptPath);
       receiptPath = null;
     }
+    markOwn(expenseId);
     const payload = { id: expenseId, description: desc, amount_cents: amount, payer_id: payerId, expense_date: date, split_type: splitType, shares, receipt_path: receiptPath, currency, original_amount_cents: originalAmount, exchange_rate: exchangeRate };
     let data;
     try { data = await rpc("cic_upsert_expense", { p_code: g.inviteCode, p_expense: payload }); }
@@ -1118,9 +1178,10 @@ async function deleteExpense(id) {
 }
 async function addPaymentRecord(g, fromId, toId, amount, date, note) {
   if (g.cloud) {
+    const payId = uid(); markOwn(payId);
     const data = await cloudOp("cic_add_payment", {
       p_code: g.inviteCode,
-      p_payment: { id: uid(), from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "", currency: baseCurrency(g) }
+      p_payment: { id: payId, from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "", currency: baseCurrency(g) }
     }, "Rimborso registrato");
     if (data === undefined) return false;
     await refreshCloudGroup(g.inviteCode).catch(() => {});
