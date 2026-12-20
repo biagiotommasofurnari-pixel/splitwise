@@ -22,6 +22,6 @@
 // segreta e non deve mai finire su GitHub.
 // ============================================================
 window.CIC_CONFIG = {
-  SUPABASE_URL: "",       // es. "https://abcdefghijklm.supabase.co"
-  SUPABASE_ANON_KEY: ""   // es. "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...."
+  SUPABASE_URL: "https://zjtxitdxlmkggrycccyg.supabase.co",       // es. "https://abcdefghijklm.supabase.co"
+  SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpqdHhpdGR4bG1rZ2dyeWNjY3lnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3NzY0MzMsImV4cCI6MjExMzM1MjQzM30.oAqxSUxMA7KgJz4AKaY2YYvETlBqfyowY0HBMILrumc"   // es. "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...."
 };
