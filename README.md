@@ -22,6 +22,14 @@ storico e ingrandibile con un tocco. Nei gruppi condivisi lo scontrino
 sta su Supabase Storage (bucket `scontrini`) ed è visibile a chi ha il
 codice invito; in modalità locale resta solo su quel telefono.
 
+Quando alleghi lo scontrino, l'app prova a **leggere importo totale e
+data** direttamente sul telefono (OCR gratuito, Tesseract.js caricato
+solo al bisogno: la prima lettura richiede internet) e li propone già
+compilati. Controllali sempre prima di salvare: su scontrini sbiaditi,
+stropicciati o fotografati male la lettura può sbagliare o fallire, e in
+quel caso inserisci importo e data a mano. Se avevi già compilato i
+campi, l'app chiede conferma prima di sostituirli.
+
 L'aggiornamento tra telefoni è automatico: l'app ricontrolla i gruppi ogni
 20 secondi quando è aperta, quando torna in primo piano e con il pulsante
 **Aggiorna ora**.

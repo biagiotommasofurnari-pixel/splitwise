@@ -162,6 +162,119 @@ async function compressReceipt(file) {
   if (!blob) throw new Error("compressione non riuscita");
   return { blob, dataUrl: canvas.toDataURL("image/jpeg", 0.8) };
 }
+/* ---------- Lettura automatica scontrino (OCR sul dispositivo) ---------- */
+let ocrToken = 0;
+function parseReceiptText(text) {
+  const raw = String(text || "");
+  const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const amountRe = /(?:€|EUR)?\s*(\d{1,3}(?:[.\s]\d{3})+|\d+)[,.](\d{2})\b/g;
+  function amountsIn(line) {
+    const out = []; let m; amountRe.lastIndex = 0;
+    while ((m = amountRe.exec(line))) {
+      const cents = parseInt(m[1].replace(/[.\s]/g, ""), 10) * 100 + parseInt(m[2], 10);
+      if (cents > 0 && cents <= 10000000) out.push(cents);
+    }
+    return out;
+  }
+  const excluded = /\b(iva|subtotale|sub totale|resto|contanti|contante|sconto|punti|saldo punti|imponibile|aliquota)\b/i;
+  let best = null;
+  lines.forEach((line, i) => {
+    const low = line.toLowerCase();
+    let score = 0;
+    if (/totale\s*(complessivo|generale|documento|scontrino)?/.test(low) && !/sub/.test(low)) score = 100;
+    else if (/da\s+pagare|totale\s+da\s+pagare/.test(low)) score = 95;
+    else if (/\btot\.?\b/.test(low)) score = 80;
+    else if (/\bimporto\b/.test(low) && !excluded.test(low)) score = 70;
+    else if (/pagamento|pagato|carta|bancomat/.test(low) && !excluded.test(low)) score = 40;
+    if (excluded.test(low) && score < 95) return;
+    let cands = amountsIn(line);
+    if (!cands.length && score >= 70 && lines[i + 1]) cands = amountsIn(lines[i + 1]);
+    cands.forEach(cents => {
+      const s = score || (line.includes("€") ? 10 : 1);
+      if (!best || s > best.score || (s === best.score && cents > best.cents))
+        best = { cents, score: s };
+    });
+  });
+  // Senza parola chiave affidabile accettiamo solo un importo con € evidente.
+  const amountCents = best && best.score >= 10 ? best.cents : null;
+  let date = null;
+  const months = { gen:1, feb:2, mar:3, apr:4, mag:5, giu:6, lug:7, ago:8, set:9, ott:10, nov:11, dic:12 };
+  function validDate(d, m, y) {
+    if (y < 100) y += 2000;
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCDate() !== d || dt.getUTCMonth() !== m - 1) return null;
+    return y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+  }
+  let dm = raw.match(/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})\b/);
+  if (dm) date = validDate(+dm[1], +dm[2], +dm[3]);
+  if (!date) {
+    dm = raw.match(/\b(\d{1,2})\s+(gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)[a-z]*\.?\s+(\d{4}|\d{2})\b/i);
+    if (dm) date = validDate(+dm[1], months[dm[2].toLowerCase()], +dm[3]);
+  }
+  return { amountCents, date };
+}
+function setOcrStatus(msg) {
+  const el = document.getElementById("efOcrStatus");
+  if (el) el.textContent = msg || "";
+}
+let tesseractLoading = null;
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (!tesseractLoading) tesseractLoading = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+    s.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error("OCR non disponibile"));
+    s.onerror = () => { tesseractLoading = null; reject(new Error("OCR non caricato (sei offline?)")); };
+    document.head.appendChild(s);
+  });
+  return tesseractLoading;
+}
+async function readReceiptOcr(file, token) {
+  setOcrStatus("Lettura scontrino in corso… puoi intanto compilare a mano.");
+  try {
+    const T = await loadTesseract();
+    const { data } = await T.recognize(file, "ita", {
+      logger: m => { if (token === ocrToken && m.status === "recognizing text")
+        setOcrStatus("Lettura scontrino in corso… " + Math.round((m.progress || 0) * 100) + "%"); }
+    });
+    if (token !== ocrToken) return;
+    const found = parseReceiptText(data && data.text);
+    const amtEl = document.getElementById("efAmount");
+    const dateEl = document.getElementById("efDate");
+    if (!amtEl || !dateEl) return;
+    const applied = [];
+    if (found.amountCents) {
+      const val = (found.amountCents / 100).toFixed(2).replace(".", ",");
+      if (!amtEl.value.trim()) { amtEl.value = val; applied.push("importo"); }
+      else if (parseMoney(amtEl.value) !== found.amountCents &&
+               confirm("Sullo scontrino leggo un importo di " + eur(found.amountCents) +
+                       ", diverso da quello inserito. Lo sostituisco?")) {
+        amtEl.value = val; applied.push("importo");
+      }
+    }
+    if (found.date) {
+      const userDate = dateEl.value && dateEl.value !== today();
+      if (!userDate) { if (dateEl.value !== found.date) applied.push("data"); dateEl.value = found.date; }
+      else if (dateEl.value !== found.date &&
+               confirm("Sullo scontrino leggo la data " + fmtDate(found.date) +
+                       ", diversa da quella inserita. La sostituisco?")) {
+        dateEl.value = found.date; applied.push("data");
+      }
+    }
+    if (applied.length)
+      setOcrStatus("✅ " + applied.join(" e ") + " riconosciut" + (applied.length > 1 ? "i" : "o") +
+                   " dallo scontrino: controlla prima di salvare.");
+    else if (found.amountCents || found.date)
+      setOcrStatus("Ho letto qualcosa dallo scontrino ma ho lasciato i tuoi valori: controlla importo e data.");
+    else
+      setOcrStatus("Non sono riuscito a leggere importo e data: inseriscili a mano.");
+  } catch (e) {
+    if (token === ocrToken)
+      setOcrStatus("Lettura automatica non riuscita (serve internet la prima volta): inserisci importo e data a mano.");
+  }
+}
+if (typeof module !== "undefined" && module.exports) module.exports = { parseReceiptText };
 async function onReceiptFile(input) {
   const file = input.files && input.files[0];
   input.value = "";
@@ -172,9 +285,11 @@ async function onReceiptFile(input) {
     receiptRemoved = false;
     updateReceiptPreview();
     toast("Scontrino pronto da salvare");
+    readReceiptOcr(file, ++ocrToken);
   } catch (e) { toast("Foto non leggibile: prova con un'altra immagine."); }
 }
 function removeReceipt() {
+  ocrToken++; setOcrStatus("");
   pendingReceipt = null; receiptRemoved = true; updateReceiptPreview();
 }
 function updateReceiptPreview() {
@@ -512,7 +627,8 @@ function expenseForm(id) {
     <button type="button" onclick="document.getElementById('efReceiptCamera').click()">📷 Fotografa scontrino</button>
     <button type="button" onclick="document.getElementById('efReceiptGallery').click()">🖼 Dalla galleria</button>
   </div>
-  <p class="muted">La foto viene ridimensionata prima del salvataggio.${g.cloud ? " Nei gruppi condivisi lo scontrino è visibile a chi ha il codice invito." : " Resta solo su questo telefono."}</p>
+  <p class="muted" id="efOcrStatus" role="status" aria-live="polite"></p>
+  <p class="muted">La foto viene ridimensionata prima del salvataggio. L'app prova a leggere importo e data sul telefono: controllali sempre prima di salvare.${g.cloud ? " Nei gruppi condivisi lo scontrino è visibile a chi ha il codice invito." : " Resta solo su questo telefono."}</p>
   <div class="actions"><button onclick="closeModal()">Annulla</button>
   <button class="primary" onclick="saveExpense()">${e ? "Salva modifiche" : "Aggiungi spesa"}</button></div>`);
   updateReceiptPreview();
