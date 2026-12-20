@@ -195,6 +195,8 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 | `index.html` | La pagina dell'app |
 | `app.js` | Tutta la logica (gruppi, spese, saldi, sincronizzazione) |
 | `config.js` | **Da compilare**: URL e anon key del tuo progetto Supabase |
+| `push-config.js` | Chiave pubblica VAPID per le notifiche push |
+| `supabase/functions/cic-push/index.ts` | Edge Function che invia le notifiche (da incollare in Supabase) |
 | `supabase-setup.sql` | Da incollare in Supabase → SQL Editor (una volta sola) |
 | `manifest.webmanifest`, `sw.js`, `icons/` | Installazione sulla schermata home |
 | `.nojekyll` | Dice a GitHub Pages di pubblicare i file così come sono |
@@ -220,3 +222,43 @@ gruppi di fiducia (famiglia, amici, viaggio), non per dati sensibili.
 - Quando decidete di chiudere, nella scheda **Saldi** tocca **Converti saldo in euro / Chiudi in euro**: scegli data e tasso (proposto da BCE/currency-api, modificabile), vedi l'anteprima dei rimborsi in euro e confermi. Saldi, spese e rimborsi vengono ribasati in euro, il gruppo passa in euro e la conversione resta registrata nello storico con data e tasso. Gli importi originali delle spese non si perdono. Possibili differenze di 1 centesimo per arrotondamento.
 - Con spese già inserite la valuta del gruppo non si cambia dall'impostazione: si usa la conversione del saldo, oppure si crea un nuovo gruppo nella valuta voluta.
 - **Aggiornamento database**: per la divisione "Addebita a" riconosciuta su tutti i telefoni, valuta del gruppo e conversione nei gruppi condivisi, riesegui `supabase-setup.sql` aggiornato in Supabase > SQL Editor (rieseguibile, senza perdere dati). Finché non lo fai: le spese in euro continuano a salvarsi, una spesa "Addebita a" si salva con i saldi corretti ma potrebbe apparire come spesa divisa in parti uguali sugli altri telefoni, e valuta del gruppo/conversione danno un avviso chiaro senza modificare nulla.
+
+## Notifiche push (avviso a app chiusa)
+
+Quando un altro membro aggiunge una spesa o un rimborso, il telefono riceve
+una notifica anche con l'app chiusa. Toccandola si apre il gruppo.
+
+- Nell'app, scheda **Notifiche** (in home e nella scheda Gruppo): tocca
+  **🔔 Attiva notifiche** e concedi il permesso. L'attivazione vale per i
+  gruppi condivisi presenti su quel telefono; i gruppi in cui entri dopo
+  vengono aggiunti automaticamente alla riapertura. **Disattiva notifiche**
+  rimuove l'iscrizione di quel telefono.
+- **Android**: funziona da Chrome; consigliato aggiungere l'app alla
+  schermata Home.
+- **iPhone**: serve iOS 16.4 o successivo e l'app **aggiunta alla schermata
+  Home** (Condividi → Aggiungi alla schermata Home); poi attiva le
+  notifiche aprendo l'app dall'icona. Dal browser Safari senza icona in
+  Home le notifiche non sono disponibili.
+- Chi inserisce la spesa non riceve la propria notifica; ogni spesa/rimborso
+  genera una sola tornata di avvisi. Modifiche ed eliminazioni non avvisano.
+- Se hai negato il permesso, riattivalo dalle impostazioni del browser
+  (Notifiche / Impostazioni sito) e torna nell'app.
+
+### Configurazione una tantum su Supabase (proprietario del progetto)
+
+1. Riesegui `supabase-setup.sql` aggiornato in **SQL Editor** (crea le
+   tabelle `cic_push_subscriptions` e `cic_push_sent` e le funzioni di
+   iscrizione; rieseguibile senza perdere dati).
+2. **Edge Functions → Deploy a new function**, nome **`cic-push`**: incolla
+   tutto il file `supabase/functions/cic-push/index.ts` e fai Deploy.
+   Lascia attiva la verifica JWT (l'app chiama con la anon key).
+3. **Edge Functions → Secrets**: imposta `VAPID_PUBLIC_KEY`,
+   `VAPID_PRIVATE_KEY` e `VAPID_SUBJECT` (`mailto:tua-email`). La coppia di
+   chiavi si genera una volta sola: la chiave **pubblica** sta in
+   `push-config.js` (può essere pubblica), la **privata** va solo in questi
+   secret: mai su GitHub, mai in chat.
+4. Prova reale: attiva le notifiche su due telefoni dello stesso gruppo,
+   chiudi l'app su uno e aggiungi una spesa dall'altro.
+
+Finché i passi 1–3 non sono fatti, l'app funziona come prima: l'attivazione
+dà un avviso chiaro e nessuna spesa viene persa.

@@ -215,6 +215,128 @@ async function cloudOp(fn, args, successMsg) {
   }
 }
 
+/* ---------- Notifiche push (Web Push) ----------
+   Il telefono si iscrive per ogni gruppo condiviso presente sul dispositivo
+   (tabella cic_push_subscriptions, tramite codice invito). Quando una spesa
+   o un rimborso nuovo viene salvato, l'app chiama la Edge Function cic-push,
+   che verifica la voce nel database e avvisa gli altri dispositivi del
+   gruppo (mai chi l'ha inserita). Senza Edge Function/secret configurati
+   la chiamata fallisce in silenzio e l'app funziona come prima. */
+const VAPID_PUBLIC = (window.CIC_PUSH || {}).VAPID_PUBLIC_KEY || "";
+function deviceId(){
+  let id = null;
+  try { id = localStorage.getItem("contiInComune.deviceId"); } catch(e){}
+  if (!id) { id = uid(); try { localStorage.setItem("contiInComune.deviceId", id); } catch(e){} }
+  return id;
+}
+function pushSupported(){
+  return CLOUD && !!VAPID_PUBLIC && "serviceWorker" in navigator &&
+         "PushManager" in window && "Notification" in window;
+}
+function isIOS(){ return /iphone|ipad|ipod/i.test(navigator.userAgent); }
+function isStandalone(){
+  return window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+}
+function urlBase64ToUint8Array(s){
+  const pad = "=".repeat((4 - s.length % 4) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+async function currentPushSubscription(){
+  if (!pushSupported()) return null;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    return await reg.pushManager.getSubscription();
+  } catch(e){ return null; }
+}
+function pushCardHtml(){
+  if (!CLOUD) return "";
+  let body;
+  if (!VAPID_PUBLIC) {
+    body = `<p class="small">Notifiche non ancora configurate.</p>`;
+  } else if (isIOS() && !isStandalone()) {
+    body = `<p class="small">Su iPhone le notifiche funzionano solo con l'app aggiunta alla schermata Home (iOS 16.4 o successivo): tocca <b>Condividi → Aggiungi alla schermata Home</b>, poi apri Conti in Comune dall'icona e attiva le notifiche da lì.</p>`;
+  } else if (!pushSupported()) {
+    body = `<p class="small">Questo browser non supporta le notifiche push. Su Android usa Chrome e aggiungi l'app alla schermata Home; su iPhone serve iOS 16.4+ e l'app in schermata Home.</p>`;
+  } else if (Notification.permission === "denied") {
+    body = `<p class="small">Permesso notifiche <b>negato</b> per questo sito. Per riattivarle: impostazioni del browser → Notifiche (o Impostazioni sito) → consenti per questa pagina, poi torna qui.</p>`;
+  } else if (db.pushEnabled && Notification.permission === "granted") {
+    body = `<p class="small">✅ <b>Notifiche attive</b> su questo telefono per i gruppi condivisi presenti qui: ricevi un avviso quando altri aggiungono spese o rimborsi, anche con l'app chiusa.</p>
+    <div class="actions"><button onclick="disablePush()">Disattiva notifiche</button></div>`;
+  } else {
+    body = `<p class="small">Ricevi un avviso sul telefono quando altri membri aggiungono una spesa o un rimborso, anche con l'app chiusa.</p>
+    <div class="actions"><button class="primary" onclick="enablePush()">🔔 Attiva notifiche</button></div>`;
+  }
+  return `<div class="card"><h2>Notifiche</h2>${body}</div>`;
+}
+async function enablePush(){
+  if (!pushSupported()) return toast("Notifiche non supportate su questo browser");
+  const groups = db.groups.filter(g => g.cloud && g.inviteCode);
+  if (!groups.length) return toast("Prima crea o entra in un gruppo condiviso");
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") { render(); return toast("Permesso notifiche non concesso"); }
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC)
+    });
+    const subJson = sub.toJSON();
+    let ok = 0;
+    for (const g of groups) {
+      try {
+        await rpc("cic_push_subscribe", { p_code: g.inviteCode, p_device_id: deviceId(), p_subscription: subJson });
+        ok++;
+      } catch(e){}
+    }
+    if (!ok) return toast("Iscrizione non salvata: riesegui supabase-setup.sql aggiornato su Supabase, poi riprova.");
+    db.pushEnabled = true; save(); render();
+    toast("Notifiche attive per " + ok + (ok === 1 ? " gruppo" : " gruppi"));
+  } catch(e) {
+    toast("Attivazione notifiche non riuscita: " + e.message);
+  }
+}
+async function disablePush(){
+  try {
+    for (const g of db.groups.filter(x => x.cloud && x.inviteCode)) {
+      try { await rpc("cic_push_unsubscribe", { p_code: g.inviteCode, p_device_id: deviceId() }); } catch(e){}
+    }
+    const sub = await currentPushSubscription();
+    if (sub) await sub.unsubscribe();
+  } catch(e){}
+  db.pushEnabled = false; save(); render();
+  toast("Notifiche disattivate su questo telefono");
+}
+/* Dopo il salvataggio di una spesa/rimborso NUOVO: avvisa gli altri.
+   Fire-and-forget: se la Edge Function non è ancora deployata, nessun errore. */
+function notifyOthers(g, kind, itemId){
+  if (!CLOUD || !g || !g.cloud || !g.inviteCode) return;
+  try {
+    fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/functions/v1/cic-push", {
+      method: "POST",
+      headers: {
+        "apikey": CFG.SUPABASE_ANON_KEY,
+        "Authorization": "Bearer " + CFG.SUPABASE_ANON_KEY,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ code: g.inviteCode, kind, itemId, deviceId: deviceId() }),
+      keepalive: true
+    }).catch(() => {});
+  } catch(e){}
+}
+/* Se le notifiche erano attive, riallinea le iscrizioni ai gruppi presenti
+   (nuovi gruppi entrati dopo l'attivazione) senza chiedere di nuovo il permesso. */
+async function syncPushSubscriptions(){
+  if (!db.pushEnabled || !pushSupported() || Notification.permission !== "granted") return;
+  const sub = await currentPushSubscription();
+  if (!sub) { db.pushEnabled = false; save(); return; }
+  const subJson = sub.toJSON();
+  for (const g of db.groups.filter(x => x.cloud && x.inviteCode)) {
+    try { await rpc("cic_push_subscribe", { p_code: g.inviteCode, p_device_id: deviceId(), p_subscription: subJson }); } catch(e){}
+  }
+}
+
 /* ---------- Scontrini ---------- */
 function receiptUrl(e) {
   if (!e) return null;
@@ -739,7 +861,7 @@ function render() {
     document.getElementById("title").textContent = "Conti in Comune";
     document.getElementById("subtitle").textContent = CLOUD ? "Spese di gruppo sincronizzate, senza account" : "Spese di gruppo, senza account e senza costi";
     fab.textContent = "+ Gruppo"; fab.onclick = () => groupForm();
-    let html = statusBanner();
+    let html = statusBanner() + pushCardHtml();
     if (!db.groups.length) {
       html += `<div class="card empty"><h2>Nessun gruppo</h2><p>Crea il primo gruppo, ad esempio “Viaggio Sicilia”, “Casa” o “Amici”${CLOUD ? ", oppure entra in un gruppo esistente con il suo codice invito" : ""}.</p>
       <div class="actions"><button class="primary" onclick="groupForm()">Crea gruppo</button>
@@ -856,7 +978,7 @@ function groupHtml(g) {
   ${CURRENCIES.map(c=>`<option value="${c[0]}" ${baseCurrency(g)===c[0]?"selected":""}>${c[0]} ${c[1]} — ${c[2]}</option>`).join("")}</select>
   <div class="actions"><button onclick="setGroupCurrency()">Salva valuta del gruppo</button>
   ${baseCurrency(g)!=="EUR" ? `<button class="primary" onclick="convertForm()">Converti saldo in euro</button>` : ""}</div></div>`;
-  return invite + curCard + `<div class="card"><h2>Persone</h2><div class="chips">${g.members.map(m => `<span class="chip">${esc(m.name)}</span>`).join("")}</div>
+  return pushCardHtml() + invite + curCard + `<div class="card"><h2>Persone</h2><div class="chips">${g.members.map(m => `<span class="chip">${esc(m.name)}</span>`).join("")}</div>
   <label>Aggiungi persona</label><input id="newMember" placeholder="Nome">
   <div class="actions"><button class="primary" onclick="addMember()">Aggiungi</button></div>
   <p class="muted">Le persone con spese o rimborsi non vengono rimosse, per non perdere lo storico.</p></div>
@@ -1144,6 +1266,7 @@ async function saveExpense() {
       closeModal(); view.tab = "spese"; render(); return;
     }
     toast((editingExpense ? "Spesa modificata" : "Spesa aggiunta") + receiptWarning);
+    if (!editingExpense) notifyOthers(g, "expense", expenseId);
     await refreshCloudGroup(g.inviteCode).catch(() => {});
   } else {
     const receipt = pendingReceipt ? pendingReceipt.dataUrl
@@ -1184,6 +1307,7 @@ async function addPaymentRecord(g, fromId, toId, amount, date, note) {
       p_payment: { id: payId, from_id: fromId, to_id: toId, amount_cents: amount, payment_date: date, note: note || "", currency: baseCurrency(g) }
     }, "Rimborso registrato");
     if (data === undefined) return false;
+    notifyOthers(g, "payment", payId);
     await refreshCloudGroup(g.inviteCode).catch(() => {});
     return true;
   }
@@ -1325,6 +1449,7 @@ render();
   }
   if (CLOUD) {
     refreshAllCloud(true);
+    syncPushSubscriptions();
     setInterval(() => { if (!document.hidden) refreshAllCloud(true); }, 20000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAllCloud(true); });
     window.addEventListener("focus", () => refreshAllCloud(true));

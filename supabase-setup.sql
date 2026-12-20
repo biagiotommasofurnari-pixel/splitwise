@@ -508,3 +508,85 @@ grant execute on function public.cic_add_payment(text, jsonb)     to anon, authe
 grant execute on function public.cic_delete_payment(text, uuid)   to anon, authenticated;
 grant execute on function public.cic_set_group_currency(text, text) to anon, authenticated;
 grant execute on function public.cic_convert_group(text, numeric, date) to anon, authenticated;
+
+-- ---------- Notifiche push (Web Push) ----------
+-- Iscrizioni push per gruppo/dispositivo. Come le altre tabelle: RLS attiva,
+-- nessuna policy anon, accesso solo tramite funzioni con codice invito.
+-- La Edge Function cic-push legge le iscrizioni con la service_role key
+-- (automatica nell'ambiente Edge) e invia le notifiche agli altri membri.
+create table if not exists public.cic_push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  group_id uuid not null references public.cic_groups(id) on delete cascade,
+  device_id text not null,
+  endpoint text not null,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (group_id, endpoint)
+);
+create index if not exists cic_push_subs_group_idx
+  on public.cic_push_subscriptions(group_id);
+
+-- Registro invii: una voce (spesa/rimborso) genera al massimo una tornata
+-- di notifiche, anche se l'app richiama la Edge Function più volte.
+create table if not exists public.cic_push_sent (
+  group_id uuid not null references public.cic_groups(id) on delete cascade,
+  item_id uuid not null,
+  kind text not null,
+  sent_at timestamptz not null default now(),
+  primary key (group_id, item_id)
+);
+
+alter table public.cic_push_subscriptions enable row level security;
+alter table public.cic_push_sent          enable row level security;
+revoke all on public.cic_push_subscriptions, public.cic_push_sent
+  from anon, authenticated;
+
+create or replace function public.cic_push_subscribe(
+  p_code text, p_device_id text, p_subscription jsonb)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  if coalesce(trim(p_device_id),'') = ''
+     or coalesce(p_subscription->>'endpoint','') = ''
+     or coalesce(p_subscription->'keys'->>'p256dh','') = ''
+     or coalesce(p_subscription->'keys'->>'auth','') = '' then
+    raise exception 'Iscrizione push non valida';
+  end if;
+  insert into public.cic_push_subscriptions
+    (group_id, device_id, endpoint, p256dh, auth)
+  values (v_group_id, trim(p_device_id), p_subscription->>'endpoint',
+          p_subscription->'keys'->>'p256dh', p_subscription->'keys'->>'auth')
+  on conflict (group_id, endpoint) do update set
+    device_id = excluded.device_id,
+    p256dh = excluded.p256dh,
+    auth = excluded.auth,
+    updated_at = now();
+  return true;
+end;
+$$;
+
+create or replace function public.cic_push_unsubscribe(
+  p_code text, p_device_id text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_group_id uuid := public.cic_group_id(p_code);
+begin
+  if v_group_id is null then raise exception 'Codice invito non valido'; end if;
+  delete from public.cic_push_subscriptions
+  where group_id = v_group_id and device_id = trim(p_device_id);
+  return true;
+end;
+$$;
+
+grant execute on function public.cic_push_subscribe(text, text, jsonb) to anon, authenticated;
+grant execute on function public.cic_push_unsubscribe(text, text)       to anon, authenticated;
